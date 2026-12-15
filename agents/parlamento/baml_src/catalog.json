@@ -1,0 +1,113 @@
+{
+  "chambers": {
+    "lower_house": { "harness": "claude", "model": "Opus 5.5", "family": "Anthropic" },
+    "senate": { "harness": "antigravity", "model": "Gemini 4 Neon", "family": "Google" },
+    "budget": { "harness": "antigravity", "model": "Gemini 4 Neon", "family": "Google" },
+    "president": { "harness": "antigravity", "model": "Gemini 4 Carbon", "family": "Google" }
+  },
+  "skills": [
+    {
+      "name": "logic-colosseum",
+      "roles": ["senate", "president"],
+      "defaults": ["senate"],
+      "origin": "plugin",
+      "source": "agents/parlamento/assets/colosseum",
+      "scripts": false
+    },
+    {
+      "name": "grilling",
+      "roles": ["lower_house", "senate", "president"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "mattpocock/skills",
+      "scripts": false
+    },
+    {
+      "name": "grill-me",
+      "roles": ["lower_house"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "mattpocock/skills",
+      "scripts": false
+    },
+    {
+      "name": "improve-codebase-architecture",
+      "roles": ["lower_house", "senate"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "mattpocock/skills",
+      "scripts": false
+    },
+    {
+      "name": "better-ui",
+      "roles": ["lower_house"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "jakubkrehel/skills",
+      "scripts": false
+    },
+    {
+      "name": "better-accessibility",
+      "roles": ["lower_house", "senate"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "jakubkrehel/skills",
+      "scripts": false
+    },
+    {
+      "name": "web-design-guidelines",
+      "roles": ["lower_house", "senate"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "vercel-labs/agent-skills",
+      "scripts": false
+    },
+    {
+      "name": "accessibility",
+      "roles": ["lower_house", "senate"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "addyosmani/web-quality-skills",
+      "scripts": false
+    },
+    {
+      "name": "antislop",
+      "roles": ["lower_house", "senate"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "miqdadbadjuber/anti-slop",
+      "scripts": false
+    },
+    {
+      "name": "code-simplifier",
+      "roles": ["lower_house", "budget"],
+      "defaults": [],
+      "origin": "unpinned",
+      "source": "rtk-ai/rtk",
+      "scripts": false
+    }
+  ],
+  "protocols": [
+    {
+      "kind": "mcp",
+      "name": "inquisitor",
+      "roles": ["lower_house", "president"],
+      "enabled": false,
+      "locator": "agents/inquisitor"
+    },
+    {
+      "kind": "a2a",
+      "name": "local-chambers",
+      "roles": [],
+      "enabled": false,
+      "locator": ""
+    },
+    {
+      "kind": "acp",
+      "name": "manual-transfer",
+      "roles": ["lower_house", "senate", "budget", "president"],
+      "enabled": false,
+      "locator": "archivo-de-prompt"
+    }
+  ]
+}

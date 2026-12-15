@@ -1,0 +1,14 @@
+[package]
+name = "parlamento-guard"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NOSTRUM-PARLAMENTO/parlamento"
+description = "Deterministic secret, PII, and publication guard for agentic repositories"
+publish = false
+
+[dependencies]
+ignore = "0.4.35"
+regex = "1"
+serde = { version = "1", features = ["derive"] }

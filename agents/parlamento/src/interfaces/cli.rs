@@ -1,0 +1,799 @@
+use std::fs;
+use std::path::Path;
+
+use crate::core::chambers::{Committee, Track};
+use crate::core::evals::{TrackFit, UsedModel, UserFeedback};
+use crate::engine::graph_ops;
+use crate::interfaces::{cervantes, darwin, mcp};
+use crate::interfaces::service::{
+    self, build_feedback, close_session, guard_session, guard_standalone, load_session,
+    parse_track_fit, prepare, promulgate_session, session_status, today_utc_date, GuardOutput,
+    StartOptions,
+};
+use crate::workspace::catalog;
+use crate::workspace::project::Session;
+
+pub fn run() -> i32 {
+    if let Ok(cwd) = std::env::var("INIT_CWD") {
+        let _ = std::env::set_current_dir(cwd);
+    }
+    match execute() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+fn execute() -> Result<i32, String> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let publish = args.iter().any(|arg| arg == "--publish");
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
+    let command = args.first().cloned().unwrap_or_default();
+
+    if command.is_empty() || command == "--help" || command == "help" {
+        print_help();
+        return Ok(0);
+    }
+
+    if command == "mcp" {
+        return mcp::run_stdio();
+    }
+
+    if command == "darwin" {
+        return run_darwin(&args[1..]);
+    }
+
+    if command == "install" {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let repo = catalog::find_repo(&cwd)?;
+        let destination = repo.join("agents").join("parlamento").join(".skills");
+        let report = catalog::install(&repo, &destination)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+        );
+        return Ok(0);
+    }
+
+    if command == "start" {
+        return run_start(&args[1..]);
+    }
+
+    if command == "guard" {
+        let scan_path = args
+            .get(1)
+            .filter(|arg| !arg.starts_with("--"))
+            .map(String::as_str);
+        return run_guard(scan_path, publish);
+    }
+
+    if command == "session" {
+        return run_session(&args[1..], publish, dry_run);
+    }
+
+    if command == "evals" {
+        return run_evals(&args[1..]);
+    }
+
+    if command == "adr" {
+        return run_adr(&args[1..]);
+    }
+
+    if command == "rules" {
+        return run_rules(&args[1..]);
+    }
+
+    if command == "check" {
+        return run_check(&args[1..]);
+    }
+
+    if command == "init" {
+        return run_init(&args[1..]);
+    }
+
+    if command == "cervantes" {
+        return run_cervantes(&args[1..]);
+    }
+
+    if command == "verify-receipt" {
+        let path = args.get(1).ok_or("Uso: parlamento verify-receipt <decree.receipt.json>")?;
+        let key = std::env::var(crate::output::receipt::RECEIPT_KEY_ENV).ok();
+        let verified = crate::output::receipt::verify(
+            std::path::Path::new(path),
+            key.as_deref().map(str::as_bytes),
+        )?;
+        println!("{}", serde_json::to_string(&verified).map_err(|error| error.to_string())?);
+        return Ok(0);
+    }
+
+    if command == "export" {
+        return run_export_cmd(&args[1..], dry_run);
+    }
+
+    Err("Comando desconocido. Ejecuta `parlamento --help`.".into())
+}
+
+fn print_help() {
+    println!(
+        "parlamento mcp\n\
+parlamento start <proyecto> \"<petición>\" [--fast-track|--urgent|--plenary|--committee tech|strategy|ui|writing] [--high-risk] [--irreversible]\n\
+parlamento install\n\
+parlamento guard <directorio> [--publish]\n\
+parlamento session <carpeta> grill [--objetivo \"..\"] [--intocable \"..\"] [--libre \"..\"] [--vara \"..\"] [--entrega \"..\"] [--skip \"<motivo>\"]\n\
+parlamento session <carpeta> prepare <cámara> [skills...]\n\
+parlamento session <carpeta> accept <cámara> <respuesta.txt> [--used-harness <h>] [--used-model <m>] [--used-family <f>]\n\
+parlamento session <carpeta> guard [--publish]\n\
+parlamento session <carpeta> status\n\
+parlamento session <carpeta> promulgate [proyecto] [--date YYYY-MM-DD] [--dry-run] [--option <id>] [--rating 1-5] [--track-fit too_light|right|too_heavy] [--feedback \"<nota>\"]\n\
+parlamento session <carpeta> close [--rating 1-5] [--track-fit too_light|right|too_heavy] [--feedback \"<nota>\"]\n\
+parlamento darwin <genesis|propose|plan|evaluate|select|express|guard|promote|fossils> ['<json>']
+parlamento adr <migrate|render <id>> [proyecto]
+parlamento rules build [proyecto]
+parlamento init --graph [proyecto]
+parlamento check [proyecto] [--paths a,b]
+parlamento cervantes <check <archivo|--commit-msg <msg>>|hook|rewrite <archivo> [--backend claude|cursor] [--apply]|install-hooks [--bin <ruta>] [--dry-run]>
+parlamento evals report [--project <ruta|hash>] [--file <ruta-evals.jsonl>]
+parlamento verify-receipt <carpeta-de-sesión>/decree.receipt.json
+parlamento export <repo> --out <dir> [--dry-run] [--receipt <ruta>] [--manifest <ruta>]"
+    );
+}
+
+fn run_export_cmd(args: &[String], dry_run: bool) -> Result<i32, String> {
+    let target_repo = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .cloned()
+        .ok_or("Uso: parlamento export <repo> --out <dir> [--dry-run] [--receipt <ruta>]")?;
+    let mut out_dir: Option<std::path::PathBuf> = None;
+    let mut receipt_path: Option<std::path::PathBuf> = None;
+    let mut manifest_path: Option<std::path::PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_dir = args.get(i + 1).map(std::path::PathBuf::from);
+                i += 2;
+            }
+            "--receipt" => {
+                receipt_path = args.get(i + 1).map(std::path::PathBuf::from);
+                i += 2;
+            }
+            "--manifest" => {
+                manifest_path = args.get(i + 1).map(std::path::PathBuf::from);
+                i += 2;
+            }
+            "--dry-run" => {
+                i += 1;
+            }
+            other => return Err(format!("Flag desconocido en export: {other}")),
+        }
+    }
+    let out_dir = out_dir.ok_or("Falta --out <dir> en `parlamento export`.")?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let repo_root = catalog::find_repo(&cwd).unwrap_or(cwd);
+    let report = crate::output::export::run_export(&crate::output::export::ExportOptions {
+        repo_root,
+        target_repo,
+        out_dir,
+        dry_run,
+        receipt_path,
+        manifest_path,
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_darwin(args: &[String]) -> Result<i32, String> {
+    let op = args.first().cloned().unwrap_or_default();
+    let mut input: serde_json::Value = match args.get(1) {
+        Some(raw) => serde_json::from_str(raw).map_err(|error| error.to_string())?,
+        None => serde_json::json!({}),
+    };
+    let Some(fields) = input.as_object_mut() else {
+        return Err("darwin espera un objeto JSON".into());
+    };
+    fields.insert("op".into(), serde_json::Value::String(op));
+    let (out, code) = match darwin::dispatch(&input) {
+        Ok(value) => (value, 0),
+        Err(fault) => (fault.to_json(), 2),
+    };
+    println!("{out}");
+    Ok(code)
+}
+
+fn run_adr(args: &[String]) -> Result<i32, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    match sub {
+        "migrate" => {
+            let project = args.get(1).map(Path::new).unwrap_or(&cwd);
+            let report = graph_ops::migrate_project_adrs(project)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        "render" => {
+            let id = args
+                .get(1)
+                .ok_or_else(|| "Uso: parlamento adr render <ADR-NNNN> [proyecto]".to_string())?;
+            let project = args.get(2).map(Path::new).unwrap_or(&cwd);
+            let md = graph_ops::render_adr(project, id)?;
+            print!("{md}");
+            Ok(0)
+        }
+        _ => Err("Uso: parlamento adr <migrate|render <id>> [proyecto]".into()),
+    }
+}
+
+fn run_rules(args: &[String]) -> Result<i32, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub != "build" {
+        return Err("Uso: parlamento rules build [proyecto]".into());
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = args.get(1).map(Path::new).unwrap_or(&cwd);
+    let report = graph_ops::build_rules(project)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_init(args: &[String]) -> Result<i32, String> {
+    if !args.iter().any(|arg| arg == "--graph") {
+        return Err("Uso: parlamento init --graph [proyecto]".into());
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let project = args
+        .iter()
+        .find(|arg| !arg.starts_with("--"))
+        .map(Path::new)
+        .unwrap_or(&cwd);
+    let report = graph_ops::init_graph(project)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_check(args: &[String]) -> Result<i32, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut project_path: Option<&Path> = None;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--paths" {
+            if let Some(raw) = args.get(i + 1) {
+                paths.extend(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                );
+                i += 2;
+                continue;
+            }
+        } else if !args[i].starts_with("--") && project_path.is_none() {
+            project_path = Some(Path::new(&args[i]));
+        }
+        i += 1;
+    }
+    let project = project_path.unwrap_or(&cwd);
+    let report = graph_ops::check_project(project, &paths)?;
+    if report.ok {
+        println!(
+            "PASS parlamento check · {}/{} reglas · wasm {}",
+            report.passed,
+            report.passed + report.failed,
+            &report.wasm_hash[..report.wasm_hash.len().min(12)]
+        );
+        Ok(0)
+    } else {
+        println!(
+            "FAIL parlamento check · {}/{} reglas fallidas",
+            report.failed,
+            report.passed + report.failed
+        );
+        for v in report.verdicts.iter().filter(|v| v.status != "PASS") {
+            eprintln!("  [{}] {} ({}): {}", v.status, v.rule_id, v.adr_id, v.message);
+        }
+        Ok(1)
+    }
+}
+
+fn run_start(args: &[String]) -> Result<i32, String> {
+    let mut positionals = Vec::new();
+    let mut explicit_track: Option<Track> = None;
+    let mut committee = Committee::None;
+    let mut high_risk = false;
+    let mut reversible = true;
+    let mut urgent = false;
+
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--fast-track" => explicit_track = Some(Track::FastTrack),
+            "--urgent" => urgent = true,
+            "--plenary" | "--colosseum" => explicit_track = Some(Track::PlenaryColosseum),
+            "--high-risk" => high_risk = true,
+            "--irreversible" => reversible = false,
+            "--committee" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "Falta el nombre de la comisión tras --committee".to_string())?;
+                committee = Committee::parse(value)
+                    .ok_or_else(|| format!("Comisión desconocida: {value}"))?;
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("Opción desconocida en start: {arg}"));
+            }
+            arg => positionals.push(arg),
+        }
+        index += 1;
+    }
+
+    let (Some(project), Some(prompt)) = (positionals.first(), positionals.get(1)) else {
+        return Err(
+            "Uso: parlamento start <proyecto> \"<petición>\" [--fast-track|--urgent|--plenary|--committee tech|strategy|ui|writing] [--high-risk] [--irreversible]"
+                .into(),
+        );
+    };
+
+    let session = service::start(StartOptions {
+        project: (*project).to_string(),
+        prompt: (*prompt).to_string(),
+        explicit_track,
+        committee,
+        high_risk,
+        reversible,
+        urgent,
+        runs_dir: None,
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&session).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_session(args: &[String], publish: bool, dry_run: bool) -> Result<i32, String> {
+    let Some(folder) = args.first() else {
+        return Err("Falta la carpeta de sesión.".into());
+    };
+    let Some(subcommand) = args.get(1).map(String::as_str) else {
+        return Err(
+            "Falta el subcomando de sesión: prepare|accept|guard|status|promulgate|close".into(),
+        );
+    };
+    let mut session = load_session(Path::new(folder))?;
+    let rest = &args[2..];
+
+    match subcommand {
+        "guard" => {
+            if publish || rest.iter().any(|arg| !arg.starts_with("--")) {
+                return Err(service::SESSION_SCAN_ERROR.into());
+            }
+            run_guard_session(&mut session)
+        }
+        "status" => {
+            let current = session_status(&session)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&current).map_err(|error| error.to_string())?
+            );
+            Ok(0)
+        }
+        "grill" => run_grill(&mut session, rest),
+        "prepare" => run_prepare(&session, rest),
+        "accept" => run_accept(&mut session, rest),
+        "promulgate" => run_promulgate(&mut session, rest, dry_run),
+        "close" | "abort" => run_close(&mut session, rest),
+        other => Err(format!("Subcomando de sesión desconocido: {other}")),
+    }
+}
+
+fn run_grill(session: &mut Session, args: &[String]) -> Result<i32, String> {
+    let mut answers = std::collections::BTreeMap::new();
+    let mut skip = None;
+    let mut pairs = args.iter();
+    while let Some(flag) = pairs.next() {
+        let value = pairs.next().ok_or_else(|| format!("{flag} necesita un valor"))?;
+        match flag.strip_prefix("--") {
+            Some("skip") => skip = Some(value.clone()),
+            Some(part) => {
+                answers.insert(part.to_string(), value.clone());
+            }
+            None => return Err(format!("Argumento inesperado: {flag}")),
+        }
+    }
+    let output = service::grill(session, &answers, skip.as_deref())?;
+    println!("{}", serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?);
+    Ok(0)
+}
+
+fn run_prepare(session: &Session, args: &[String]) -> Result<i32, String> {
+    let chamber_name = args.first().ok_or_else(|| {
+        "Uso: parlamento session <carpeta> prepare <cámara> [skills...]".to_string()
+    })?;
+    let skill_names = args
+        .iter()
+        .skip(1)
+        .filter(|arg| !arg.starts_with("--") && arg.as_str() != "-")
+        .cloned()
+        .collect::<Vec<_>>();
+    let output = prepare(session, chamber_name, &skill_names)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_accept(session: &mut Session, args: &[String]) -> Result<i32, String> {
+    let (Some(chamber_name), Some(response_path)) = (args.first(), args.get(1)) else {
+        return Err("Uso: parlamento session <carpeta> accept <cámara> <respuesta.txt>".into());
+    };
+    let (mut harness, mut model, mut family) = (None, None, None);
+    let mut options = args[2..].iter();
+    while let Some(flag) = options.next() {
+        let slot = match flag.as_str() {
+            "--used-harness" => &mut harness,
+            "--used-model" => &mut model,
+            "--used-family" => &mut family,
+            other => return Err(format!("Opción desconocida en accept: {other}")),
+        };
+        let value = options
+            .next()
+            .ok_or_else(|| format!("Falta el valor tras {flag}"))?;
+        *slot = Some(value.as_str());
+    }
+    let used = UsedModel::declared(harness, model, family)?;
+    let raw = fs::read_to_string(response_path).map_err(|error| error.to_string())?;
+    let next = service::accept_raw(session, chamber_name, &raw, used)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&next).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_guard_session(session: &mut Session) -> Result<i32, String> {
+    let output = guard_session(session)?;
+    print_guard(&GuardOutput {
+        publish: false,
+        verdict: output.verdict,
+        findings: output.findings,
+    })
+}
+
+fn run_guard(scan_path: Option<&str>, publish: bool) -> Result<i32, String> {
+    let Some(scan_path) = scan_path else {
+        return Err("Uso: parlamento guard <directorio> [--publish]".into());
+    };
+    print_guard(&guard_standalone(Path::new(scan_path), publish)?)
+}
+
+fn print_guard(output: &GuardOutput) -> Result<i32, String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(output).map_err(|error| error.to_string())?
+    );
+    Ok(if output.findings.is_empty() { 0 } else { 1 })
+}
+
+/// Feedback flags shared by `promulgate` and `close`.
+#[derive(Default)]
+struct FeedbackArgs {
+    rating: Option<u8>,
+    track_fit: Option<TrackFit>,
+    note: Option<String>,
+}
+
+impl FeedbackArgs {
+    /// Consumes the flag at `index` and its value. Returns false when the flag is not its own.
+    fn take(&mut self, args: &[String], index: &mut usize) -> Result<bool, String> {
+        let flag = args[*index].as_str();
+        let missing = match flag {
+            "--rating" => "Falta un número (1-5) tras --rating",
+            "--track-fit" => "Falta valor tras --track-fit",
+            "--feedback" => "Falta la nota tras --feedback",
+            _ => return Ok(false),
+        };
+        *index += 1;
+        let raw = args.get(*index).ok_or_else(|| missing.to_string())?;
+        match flag {
+            "--rating" => {
+                let value = raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("Valor inválido para --rating: {raw}"))?;
+                self.rating = Some(value);
+            }
+            "--track-fit" => self.track_fit = Some(parse_track_fit(raw)?),
+            _ => self.note = Some(raw.clone()),
+        }
+        Ok(true)
+    }
+
+    fn build(self) -> Result<Option<UserFeedback>, String> {
+        build_feedback(self.rating, self.track_fit, self.note)
+    }
+}
+
+fn run_promulgate(session: &mut Session, args: &[String], dry_run: bool) -> Result<i32, String> {
+    let mut target_dir: Option<String> = None;
+    let mut date = today_utc_date();
+    let mut chosen_option: Option<String> = None;
+    let mut feedback = FeedbackArgs::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        if feedback.take(args, &mut index)? {
+            index += 1;
+            continue;
+        }
+        match args[index].as_str() {
+            "--dry-run" => {}
+            "--option" => {
+                index += 1;
+                chosen_option = Some(
+                    args.get(index)
+                        .ok_or_else(|| "Falta el id tras --option".to_string())?
+                        .clone(),
+                );
+            }
+            "--date" => {
+                index += 1;
+                date = args
+                    .get(index)
+                    .ok_or_else(|| "Falta la fecha tras --date (YYYY-MM-DD)".to_string())?
+                    .clone();
+            }
+            arg if arg.starts_with("--") => {
+                return Err(format!("Opción desconocida en promulgate: {arg}"));
+            }
+            arg => target_dir = Some(arg.to_string()),
+        }
+        index += 1;
+    }
+
+    let feedback = feedback.build()?;
+    let report = promulgate_session(
+        session,
+        target_dir.as_deref().map(Path::new),
+        &date,
+        dry_run,
+        chosen_option.as_deref(),
+        feedback,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_close(session: &mut Session, args: &[String]) -> Result<i32, String> {
+    let mut feedback = FeedbackArgs::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        if feedback.take(args, &mut index)? {
+            index += 1;
+            continue;
+        }
+        return Err(format!("Opción desconocida en close: {}", args[index]));
+    }
+
+    let feedback = feedback.build()?;
+    let record = close_session(session, feedback)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_evals(args: &[String]) -> Result<i32, String> {
+    let subcommand = args.first().map(String::as_str).unwrap_or("");
+    if subcommand != "report" {
+        return Err(
+            "Uso: parlamento evals report [--project <ruta|hash>] [--file <ruta-evals.jsonl>]"
+                .into(),
+        );
+    }
+    let mut project_filter: Option<String> = None;
+    let mut file_override: Option<String> = None;
+    let mut index = 1usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--project" => {
+                index += 1;
+                project_filter = Some(
+                    args.get(index)
+                        .ok_or_else(|| "Falta la ruta o hash tras --project".to_string())?
+                        .clone(),
+                );
+            }
+            "--file" => {
+                index += 1;
+                file_override = Some(
+                    args.get(index)
+                        .ok_or_else(|| "Falta la ruta del archivo tras --file".to_string())?
+                        .clone(),
+                );
+            }
+            arg => return Err(format!("Opción desconocida en evals report: {arg}")),
+        }
+        index += 1;
+    }
+    let report = service::evals_report(
+        project_filter.as_deref(),
+        file_override.as_deref().map(Path::new),
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+    );
+    Ok(0)
+}
+
+fn run_cervantes(args: &[String]) -> Result<i32, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    match sub {
+        "check" => {
+            let mut repo = cwd;
+            let mut target_file: Option<String> = None;
+            let mut commit_msg: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo" => {
+                        i += 1;
+                        repo = Path::new(
+                            args.get(i).ok_or_else(|| "Falta ruta tras --repo".to_string())?,
+                        )
+                        .to_path_buf();
+                    }
+                    "--commit-msg" => {
+                        i += 1;
+                        commit_msg = Some(
+                            args.get(i)
+                                .ok_or_else(|| "Falta mensaje tras --commit-msg".to_string())?
+                                .clone(),
+                        );
+                    }
+                    "--json" => as_json = true,
+                    arg if !arg.starts_with("--") && target_file.is_none() => {
+                        target_file = Some(arg.to_string());
+                    }
+                    arg => return Err(format!("Opción desconocida en cervantes check: {arg}")),
+                }
+                i += 1;
+            }
+            let output = if let Some(msg) = commit_msg {
+                cervantes::check_commit_in_repo(&repo, &msg)?
+            } else if let Some(file) = target_file {
+                cervantes::check_file_in_repo(&repo, &file)?
+            } else {
+                return Err(
+                    "Uso: parlamento cervantes check <archivo|--commit-msg <msg>> [--repo <dir>] [--json]"
+                        .into(),
+                );
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", output.compact);
+            }
+            Ok(if output.report.verdict == cervantes_core::Verdict::Rejected {
+                2
+            } else {
+                0
+            })
+        }
+        "hook" => {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("Error leyendo stdin del hook: {e}"))?;
+            let result = cervantes::handle_post_tool_use_hook(&buf)?;
+            if let Some(out) = result.stdout {
+                println!("{out}");
+            }
+            if let Some(err) = result.stderr {
+                eprintln!("{err}");
+            }
+            Ok(result.exit_code)
+        }
+        "rewrite" => {
+            let mut repo = cwd;
+            let mut target_file: Option<String> = None;
+            let mut backend = cervantes::HeadlessBackend::Claude;
+            let mut apply = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo" => {
+                        i += 1;
+                        repo = Path::new(
+                            args.get(i).ok_or_else(|| "Falta ruta tras --repo".to_string())?,
+                        )
+                        .to_path_buf();
+                    }
+                    "--backend" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "Falta valor tras --backend".to_string())?;
+                        backend = cervantes::HeadlessBackend::parse(raw)?;
+                    }
+                    "--apply" => apply = true,
+                    arg if !arg.starts_with("--") && target_file.is_none() => {
+                        target_file = Some(arg.to_string());
+                    }
+                    arg => return Err(format!("Opción desconocida en cervantes rewrite: {arg}")),
+                }
+                i += 1;
+            }
+            let file = target_file.ok_or_else(|| {
+                "Uso: parlamento cervantes rewrite <archivo> [--repo <dir>] [--backend claude|cursor] [--apply]".to_string()
+            })?;
+            let output = cervantes::rewrite_file(&repo, &file, backend, apply)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        "install-hooks" => {
+            let mut bin_path = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut dry_run = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bin" => {
+                        i += 1;
+                        bin_path = Path::new(
+                            args.get(i).ok_or_else(|| "Falta ruta tras --bin".to_string())?,
+                        )
+                        .to_path_buf();
+                    }
+                    "--dry-run" => dry_run = true,
+                    arg => {
+                        return Err(format!(
+                            "Opción desconocida en cervantes install-hooks: {arg}"
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            let home = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| "No se encontró USERPROFILE ni HOME.".to_string())?;
+            let report = cervantes::install_global_hooks(&home, &bin_path, dry_run)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        _ => Err(
+            "Uso: parlamento cervantes <check|hook|rewrite|install-hooks> ...".into(),
+        ),
+    }
+}

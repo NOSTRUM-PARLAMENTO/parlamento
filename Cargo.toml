@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/parlamento-guard",
+    "crates/parlamento-graph",
+    "crates/cervantes-core",
+    "crates/darwin-core",
+    "agents/parlamento",
+]

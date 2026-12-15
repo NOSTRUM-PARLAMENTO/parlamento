@@ -1,0 +1,30 @@
+[package]
+name = "parlamento"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NOSTRUM-PARLAMENTO/parlamento"
+description = "Deterministic agentic control plane with Rust state machine, BAML contracts, WASM invariants, and MCP"
+publish = false
+
+[features]
+default = []
+core-fixtures = []
+
+[dependencies]
+baml = "=0.226.3"
+cervantes-core = { path = "../../crates/cervantes-core" }
+darwin-core = { path = "../../crates/darwin-core" }
+parlamento-graph = { path = "../../crates/parlamento-graph" }
+parlamento-guard = { path = "../../crates/parlamento-guard" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+toml_edit = "0.22"
+uuid = { version = "1", features = ["v4"] }
+wasmi = "0.40"
+
+[dev-dependencies]
+wat = "1"
