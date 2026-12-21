@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::budget::{Mode, MAX_K};
+use crate::holdout::HoldoutManifest;
 use crate::{Code, Fault, Res};
 
 /// One holdout case run by one variant. Never built from operative `evals.jsonl` sessions.
@@ -218,6 +219,27 @@ pub fn score(runs: &[Run]) -> Vec<Fitness> {
     }
     out.sort_by(compare);
     out
+}
+
+/// Rejects any run belonging to `sealed_test` so optimization/fitness never reads sealed cases (`Plan 028` S0-SEAL).
+pub fn reject_sealed_runs(runs: &[Run], manifest: &HoldoutManifest) -> Res<()> {
+    if let Some(leaked) = runs.iter().find(|r| manifest.is_sealed_case(&r.case)) {
+        return Err(Fault::new(
+            Code::Leak,
+            json!({
+                "at": "fitness.sealed_test",
+                "case": leaked.case,
+                "h": leaked.h
+            }),
+        ));
+    }
+    Ok(())
+}
+
+/// Scores variants strictly on `dev` cases, aborting with `Code::Leak` if any `sealed_test` run is present (`S0-SEAL`).
+pub fn score_dev_only(runs: &[Run], manifest: &HoldoutManifest) -> Res<Vec<Fitness>> {
+    reject_sealed_runs(runs, manifest)?;
+    Ok(score(runs))
 }
 
 /// Best first (`el -> has_behavioral -> a -> cov -> w -> ef`) WITHOUT hash tie-breaking (`DH-02`, `DH-05`).

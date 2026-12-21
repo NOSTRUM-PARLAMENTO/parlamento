@@ -13,6 +13,83 @@ use crate::mutate::Variant;
 use crate::{Code, Fault, Res};
 
 pub const DEFAULT_FOSSIL_CAP: usize = 256;
+pub const GUARD_REJECTS_FILE: &str = "guard_rejects.jsonl";
+
+/// Deterministic rejection / fossil cause enum persisted in `guard_rejects.jsonl` (`Plan 035` MC-B2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    Syntax,
+    MissingSlot,
+    ImmutablePath,
+    DisallowedPath,
+    Leak,
+    RegressionEl,
+    RegressionA,
+    RegressionW,
+    RegressionEf,
+    FossilResurrection,
+}
+
+impl RejectReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Syntax => "syntax",
+            Self::MissingSlot => "missing_slot",
+            Self::ImmutablePath => "immutable_path",
+            Self::DisallowedPath => "disallowed_path",
+            Self::Leak => "leak",
+            Self::RegressionEl => "regression_el",
+            Self::RegressionA => "regression_a",
+            Self::RegressionW => "regression_w",
+            Self::RegressionEf => "regression_ef",
+            Self::FossilResurrection => "fossil_resurrection",
+        }
+    }
+
+    pub fn from_breach_code(code: Code) -> Self {
+        match code {
+            Code::Slot => Self::MissingSlot,
+            Code::Immutable => Self::ImmutablePath,
+            Code::Allow => Self::DisallowedPath,
+            Code::Leak => Self::Leak,
+            _ => Self::Syntax,
+        }
+    }
+
+    pub fn from_fitness_regression(winner: &Fitness, loser: &Fitness) -> Self {
+        if winner.el && !loser.el {
+            Self::RegressionEl
+        } else if winner.a > loser.a {
+            Self::RegressionA
+        } else if winner.w > loser.w {
+            Self::RegressionW
+        } else {
+            Self::RegressionEf
+        }
+    }
+}
+
+/// Deterministic D1-GUARD / fossil rejection record persisted in `guard_rejects.jsonl` (`Plan 035` MC-B2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardReject {
+    pub h: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub reason: RejectReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    pub rejected_diff: String,
+}
+
+/// Summary returned by [`Store::verify_lineage_integrity`] (`Plan 035` MC-B2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageIntegrity {
+    pub living: usize,
+    pub fossils: usize,
+    pub archive_elites: usize,
+    pub verified_links: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fossil {
@@ -195,5 +272,115 @@ impl Store {
         let mut items: Vec<Elite> = archive.replay.values().cloned().collect();
         items.extend(archive.behavioral.values().cloned());
         self.write("archive.jsonl", &items)
+    }
+
+    /// Reads deterministic guard/fossil rejection telemetry from `guard_rejects.jsonl` (`MC-B2`).
+    pub fn guard_rejects(&self) -> Res<Vec<GuardReject>> {
+        self.read(GUARD_REJECTS_FILE)
+    }
+
+    /// Persists one rejection record into `guard_rejects.jsonl` after passing `parlamento-guard` (`MC-B2`).
+    pub fn record_guard_reject(&self, reject: GuardReject) -> Res<()> {
+        self.record_guard_rejects(&[reject])
+    }
+
+    /// Persists a batch of rejection records into `guard_rejects.jsonl` (`MC-B2`).
+    pub fn record_guard_rejects(&self, rejects: &[GuardReject]) -> Res<()> {
+        if rejects.is_empty() {
+            return Ok(());
+        }
+        let mut all = self.guard_rejects()?;
+        all.extend_from_slice(rejects);
+        self.write(GUARD_REJECTS_FILE, &all)
+    }
+
+    /// Verifies lineage `parent_id` integrity across `lineage.jsonl`, `fossils.jsonl`, and `archive.jsonl` (`MC-B2`).
+    /// Fails with `Code::Hash` if any `g > 0` variant has no parent, if any `parent_id` is dangling,
+    /// or if an archived elite's `parent_id` disagrees with its stored variant.
+    pub fn verify_lineage_integrity(&self) -> Res<LineageIntegrity> {
+        let living = self.living()?;
+        let fossils = self.fossils()?;
+        let archive = self.load_archive()?;
+
+        let mut known: BTreeSet<&str> = BTreeSet::new();
+        let mut expected_parent: std::collections::BTreeMap<&str, Option<&str>> =
+            std::collections::BTreeMap::new();
+        for v in &living {
+            known.insert(v.h.as_str());
+            expected_parent.insert(v.h.as_str(), v.p.first().map(String::as_str));
+        }
+        for f in &fossils {
+            known.insert(f.v.h.as_str());
+            expected_parent.insert(f.v.h.as_str(), f.v.p.first().map(String::as_str));
+        }
+
+        let mut verified_links = 0usize;
+        for v in living.iter().chain(fossils.iter().map(|f| &f.v)) {
+            if v.g > 0 && v.p.is_empty() {
+                return Err(Fault::new(
+                    Code::Hash,
+                    json!({ "h": v.h, "g": v.g, "reason": "missing_parent_id" }),
+                ));
+            }
+            for pid in &v.p {
+                if !known.contains(pid.as_str()) {
+                    return Err(Fault::new(
+                        Code::Hash,
+                        json!({ "h": v.h, "parent_id": pid, "reason": "dangling_parent_id" }),
+                    ));
+                }
+                verified_links += 1;
+            }
+        }
+
+        let elites: Vec<&Elite> = archive
+            .replay
+            .values()
+            .chain(archive.behavioral.values())
+            .collect();
+        for elite in &elites {
+            if let Some(pid) = elite.parent_id.as_deref() {
+                if !known.contains(pid) {
+                    return Err(Fault::new(
+                        Code::Hash,
+                        json!({
+                            "h": elite.h,
+                            "parent_id": pid,
+                            "reason": "dangling_archive_parent_id"
+                        }),
+                    ));
+                }
+                if let Some(Some(exp)) = expected_parent.get(elite.h.as_str()) {
+                    if *exp != pid {
+                        return Err(Fault::new(
+                            Code::Hash,
+                            json!({
+                                "h": elite.h,
+                                "parent_id": pid,
+                                "expected_parent_id": exp,
+                                "reason": "mismatched_archive_parent_id"
+                            }),
+                        ));
+                    }
+                }
+                verified_links += 1;
+            } else if let Some(Some(exp)) = expected_parent.get(elite.h.as_str()) {
+                return Err(Fault::new(
+                    Code::Hash,
+                    json!({
+                        "h": elite.h,
+                        "expected_parent_id": exp,
+                        "reason": "missing_archive_parent_id"
+                    }),
+                ));
+            }
+        }
+
+        Ok(LineageIntegrity {
+            living: living.len(),
+            fossils: fossils.len(),
+            archive_elites: elites.len(),
+            verified_links,
+        })
     }
 }

@@ -5,7 +5,9 @@ use std::process::Command;
 
 use darwin_core::archive::PARETO_MAX_CELLS;
 use darwin_core::budget::{self, BudgetLimits, Ledger, Mode, MIN_PROFILE_TOKENS, PRICING_TABLE_VERSION};
-use darwin_core::fitness::{compare_fitness, same_variant, score, Run};
+use darwin_core::fitness::{
+    compare_fitness, reject_sealed_runs, same_variant, score, score_dev_only, Run,
+};
 use darwin_core::gates::{
     check_plan14_gate, require_promotion_case_count, EVOLVE_BLOCK_MAX_CHARS, PROMOTE_MIN_CASES,
 };
@@ -14,11 +16,11 @@ use darwin_core::genome_v2::{AgentGenome, GenomeAdapter, MetaLocus, ParlamentoAd
 use darwin_core::guard::{self, CATALOG};
 use darwin_core::holdout::{self, HoldoutManifest, DEFAULT_MANIFEST};
 use darwin_core::mutate::{brood, Rng, Variant};
-use darwin_core::store::{Store, DEFAULT_FOSSIL_CAP};
+use darwin_core::store::{GuardReject, RejectReason, Store, DEFAULT_FOSSIL_CAP};
 use darwin_core::surrogate::{
-    export_features, genome_features, propose_guided, ContextualBandit, Surrogate,
+    export_features_with_rejects, genome_features, propose_guided, ContextualBandit, Surrogate,
 };
-use darwin_core::trajectory::curate_trajectories;
+use darwin_core::trajectory::curate_trajectories_with_repos;
 use darwin_core::{Code, Fault, Res};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -180,7 +182,9 @@ pub fn dispatch(args: &Value) -> Res<Value> {
                 let all_runs = store.all_runs()?;
                 let living = store.living()?;
                 let fossils = store.fossils()?;
-                let rows = export_features("parlamento", &living, &fossils, &all_runs)?;
+                let rejects = store.guard_rejects()?;
+                let rows =
+                    export_features_with_rejects("parlamento", &living, &fossils, &all_runs, &rejects)?;
                 let mut model = ContextualBandit::default();
                 model.fit(&rows);
                 let pool_n = (n * 3).min(9);
@@ -281,6 +285,17 @@ pub fn dispatch(args: &Value) -> Res<Value> {
                     let breaches =
                         guard::check_adapter(&adapter, &[CATALOG.to_string()], &base, &phenotype);
                     if !breaches.is_empty() {
+                        let rej: Vec<GuardReject> = breaches
+                            .iter()
+                            .map(|b| GuardReject {
+                                h: h.clone(),
+                                parent_id: None,
+                                reason: RejectReason::from_breach_code(b.e),
+                                at: Some(b.at.clone()),
+                                rejected_diff: format!("guard_breach:{}", b.at),
+                            })
+                            .collect();
+                        let _ = store.record_guard_rejects(&rej);
                         return Err(Fault::new(Code::Slot, json!({ "at": "z", "b": breaches })));
                     }
                     z.seats
@@ -332,11 +347,15 @@ pub fn dispatch(args: &Value) -> Res<Value> {
             }
             let mut runs = runs_a.clone();
             runs.extend(runs_b.clone());
-            let ranked = score(&runs);
+            let ranked = match load_holdout(args)? {
+                Some(manifest) => score_dev_only(&runs, &manifest)?,
+                None => score(&runs),
+            };
             if compare_fitness(&ranked[0], &ranked[1]) == Ordering::Equal {
                 return Ok(json!({ "tie": true, "f": ranked }));
             }
             let (win, lose) = (&ranked[0], &ranked[1]);
+            let loser_var = store.find(&lose.h)?;
             let (win_runs, lose_runs) = if win.h == a {
                 (&runs_a, &runs_b)
             } else {
@@ -365,6 +384,20 @@ pub fn dispatch(args: &Value) -> Res<Value> {
                 }
             }
             store.extinct_with_reg(&lose.h, &win.h, Some(lose.clone()), reg.clone())?;
+            let (parent_id, rejected_diff) = match loser_var {
+                Some(ref v) => (
+                    v.p.first().cloned(),
+                    serde_json::to_string(&v.o).unwrap_or_else(|_| "[]".to_string()),
+                ),
+                None => (None, "[]".to_string()),
+            };
+            store.record_guard_reject(GuardReject {
+                h: lose.h.clone(),
+                parent_id,
+                reason: RejectReason::from_fitness_regression(win, lose),
+                at: Some(format!("select:vs:{}", win.h)),
+                rejected_diff,
+            })?;
             Ok(json!({ "w": win.h, "l": lose.h, "reg": reg, "f": ranked }))
         }
         "express" => {
@@ -394,6 +427,13 @@ pub fn dispatch(args: &Value) -> Res<Value> {
         "export-features" => export_features_op(args),
         "curate-trajectories" => curate_trajectories_op(args),
         "ledger" => ledger_op(args),
+        "verify-lineage" => Ok(json!(store(args)?.verify_lineage_integrity()?)),
+        "rejects" => {
+            let limit: usize = arg(args, "limit")?.unwrap_or(50);
+            let rejects = store(args)?.guard_rejects()?;
+            let skip = rejects.len().saturating_sub(limit);
+            Ok(json!(rejects.into_iter().skip(skip).collect::<Vec<_>>()))
+        }
         "fossils" => {
             let limit: usize = arg(args, "limit")?.unwrap_or(20);
             let fossils = store(args)?.fossils()?;
@@ -484,7 +524,9 @@ fn promote(args: &Value) -> Res<Value> {
             json!({ "h": h, "reason": "fossil_promotion_forbidden" }),
         ));
     }
-    let phenotype = variant(&store, &h)?.z.express(&base)?;
+    let var = variant(&store, &h)?;
+    let parent_id = var.p.first().cloned();
+    let phenotype = var.z.express(&base)?;
     if catalog::parse_catalog(&phenotype.to_string()).is_err() {
         return Err(Fault::new(Code::Viable, json!({ "h": h })));
     }
@@ -505,6 +547,17 @@ fn promote(args: &Value) -> Res<Value> {
     let breaches = guard::check_adapter(&adapter, &changed(&repo, &reference)?, &base, &phenotype);
     if !breaches.is_empty() {
         std::fs::write(&path, previous).map_err(|e| Fault::new(Code::Io, e.to_string()))?;
+        let rej: Vec<GuardReject> = breaches
+            .iter()
+            .map(|b| GuardReject {
+                h: h.clone(),
+                parent_id: parent_id.clone(),
+                reason: RejectReason::from_breach_code(b.e),
+                at: Some(b.at.clone()),
+                rejected_diff: format!("promote_breach:{}", b.at),
+            })
+            .collect();
+        let _ = store.record_guard_rejects(&rej);
         return Ok(json!({ "ok": false, "h": h, "b": breaches }));
     }
     Ok(json!({
@@ -579,13 +632,19 @@ fn archive_op(args: &Value) -> Res<Value> {
                     .collect(),
                 Mode::Behavioral => all_runs,
             };
+            if let Some(manifest) = load_holdout(args)? {
+                reject_sealed_runs(&pool, &manifest)?;
+            }
             let fitness = score(&pool)
                 .into_iter()
                 .find(|f| f.h == h)
                 .ok_or_else(|| input("runs"))?;
+            let parent_id = store.find(&h)?.and_then(|v| v.p.first().cloned());
             let inserted = match mode {
-                Mode::Replay => archive.insert_replay(genome, fitness),
-                Mode::Behavioral => archive.insert_behavioral(genome, fitness),
+                Mode::Replay => archive.insert_replay_with_parent(genome, fitness, parent_id),
+                Mode::Behavioral => {
+                    archive.insert_behavioral_with_parent(genome, fitness, parent_id)
+                }
             };
             store.save_archive(&archive)?;
             Ok(json!({ "inserted": inserted, "summary": archive.summary() }))
@@ -875,14 +934,15 @@ fn campaign_op(args: &Value) -> Res<Value> {
     }))
 }
 
-/// Exports tabular features from `lineage.jsonl`, `runs.jsonl` and `fossils.jsonl` (`Plan 014` D14-01).
+/// Exports tabular features from `lineage.jsonl`, `runs.jsonl`, `fossils.jsonl`, and `guard_rejects.jsonl` (`D14-01` + `MC-B2`).
 fn export_features_op(args: &Value) -> Res<Value> {
     let agent = arg::<String>(args, "agent")?.unwrap_or_else(|| "parlamento".to_string());
     let store = store(args)?;
     let living = store.living()?;
     let fossils = store.fossils()?;
     let runs = store.all_runs()?;
-    let rows = export_features(&agent, &living, &fossils, &runs)?;
+    let rejects = store.guard_rejects()?;
+    let rows = export_features_with_rejects(&agent, &living, &fossils, &runs, &rejects)?;
     if let Some(out_path) = arg::<String>(args, "out")? {
         let mut text = String::new();
         for row in &rows {
@@ -892,19 +952,39 @@ fn export_features_op(args: &Value) -> Res<Value> {
             text.push('\n');
         }
         std::fs::write(&out_path, text).map_err(|e| Fault::new(Code::Io, e.to_string()))?;
-        return Ok(json!({ "rows": rows.len(), "out": out_path, "guard_clean": true }));
+        return Ok(json!({
+            "rows": rows.len(),
+            "guard_rejects_total": rejects.len(),
+            "out": out_path,
+            "guard_clean": true
+        }));
     }
-    Ok(json!({ "rows": rows.len(), "guard_clean": true, "sample": rows.iter().take(5).collect::<Vec<_>>() }))
+    Ok(json!({
+        "rows": rows.len(),
+        "guard_rejects_total": rejects.len(),
+        "guard_clean": true,
+        "sample": rows.iter().take(5).collect::<Vec<_>>()
+    }))
 }
 
-/// Curates anonymized `(genome_before, diff_op, genome_after, outcome)` trajectories (`Plan 015` D15-01).
+/// Curates anonymized `(source_repo_hash, genome_before, diff_op, genome_after, outcome)` trajectories (`D15-01` + `MC-S0`).
 fn curate_trajectories_op(args: &Value) -> Res<Value> {
     let schema = arg::<String>(args, "agent_schema")?.unwrap_or_else(|| "parlamento-v2".to_string());
     let store = store(args)?;
     let living = store.living()?;
     let fossils = store.fossils()?;
     let runs = store.all_runs()?;
-    let pairs = curate_trajectories(&schema, &living, &fossils, &runs)?;
+    let mut repo_by_case = BTreeMap::new();
+    if let Some(manifest) = load_holdout(args)? {
+        for c in manifest.cases {
+            if let Some(repo) = c.source_repo_hash {
+                if !repo.trim().is_empty() {
+                    repo_by_case.insert(c.id, repo);
+                }
+            }
+        }
+    }
+    let pairs = curate_trajectories_with_repos(&schema, &living, &fossils, &runs, &repo_by_case)?;
     if let Some(out_path) = arg::<String>(args, "out")? {
         let mut text = String::new();
         for pair in &pairs {

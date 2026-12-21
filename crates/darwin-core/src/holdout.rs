@@ -12,6 +12,24 @@ use crate::{Code, Fault, Res};
 
 pub const DEFAULT_MANIFEST: &str = ".parlamento/holdout/manifest.toml";
 
+/// Split assignment for a holdout case (`Plan 028` S0-SEAL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseSplit {
+    Dev,
+    SealedTest,
+}
+
+/// Provenance of a holdout case for anti-contamination enforcement (`Plan 028` S0-SEAL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseOrigin {
+    PublicPostCutoff,
+    PublicPreCutoff,
+    PrivateLocal,
+    Synthetic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldoutCase {
     pub id: String,
@@ -29,6 +47,38 @@ pub struct HoldoutCase {
     pub max_summary_words: Option<usize>,
     #[serde(default)]
     pub expected_invariants: Vec<String>,
+    /// Partition assignment (`dev` by default; `sealed_test` is isolated from fitness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<CaseSplit>,
+    /// Deterministic hash of the source repository for zero-overlap repo grouping (`S0-SEAL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_hash: Option<String>,
+    /// Provenance tag used to enforce post-cutoff or `private_local` on `sealed_test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CaseOrigin>,
+    /// ISO date (`YYYY-MM-DD`) of the underlying event for post-cutoff verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_date: Option<String>,
+}
+
+impl HoldoutCase {
+    pub fn effective_split(&self) -> CaseSplit {
+        self.split.unwrap_or(CaseSplit::Dev)
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.effective_split() == CaseSplit::SealedTest
+    }
+
+    /// Returns `source_repo_hash` when set, or a deterministic fallback to `case.id`
+    /// for legacy manifest entries prior to full repo-hash migration.
+    pub fn effective_repo_hash(&self) -> &str {
+        self.source_repo_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.id.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +142,10 @@ pub struct HoldoutManifest {
     pub schema_version: u32,
     #[serde(default)]
     pub genome_h: Option<String>,
+    /// Optional ISO cutoff date (`YYYY-MM-DD`); `public_post_cutoff` cases in `sealed_test`
+    /// must have `event_date > cutoff_date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_date: Option<String>,
     #[serde(default)]
     pub canonical_models: BTreeMap<String, String>,
     #[serde(default)]
@@ -133,7 +187,95 @@ impl HoldoutManifest {
                 ));
             }
         }
+        manifest.validate_splits()?;
         Ok(manifest)
+    }
+
+    /// Enforces `Plan 028` `S0-SEAL`:
+    /// 1. `repos(dev) ∩ repos(sealed_test) == ∅` (grouped by `source_repo_hash`).
+    /// 2. `sealed_test` only admits `private_local` or verifiable `public_post_cutoff`
+    ///    (never `synthetic` or `public_pre_cutoff`).
+    pub fn validate_splits(&self) -> Res<()> {
+        let mut dev_repos: BTreeSet<&str> = BTreeSet::new();
+        let mut sealed_repos: BTreeSet<&str> = BTreeSet::new();
+
+        for c in &self.cases {
+            let repo = c.effective_repo_hash();
+            match c.effective_split() {
+                CaseSplit::Dev => {
+                    dev_repos.insert(repo);
+                }
+                CaseSplit::SealedTest => {
+                    match c.origin {
+                        Some(CaseOrigin::PrivateLocal) => {}
+                        Some(CaseOrigin::PublicPostCutoff) => {
+                            let Some(ev) = c
+                                .event_date
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return Err(Fault::new(
+                                    Code::Case,
+                                    json!({
+                                        "case": c.id,
+                                        "reason": "sealed_test_missing_event_date"
+                                    }),
+                                ));
+                            };
+                            if let Some(cutoff) = self
+                                .cutoff_date
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if ev <= cutoff {
+                                    return Err(Fault::new(
+                                        Code::Case,
+                                        json!({
+                                            "case": c.id,
+                                            "event_date": ev,
+                                            "cutoff_date": cutoff,
+                                            "reason": "sealed_test_not_post_cutoff"
+                                        }),
+                                    ));
+                                }
+                            }
+                        }
+                        Some(CaseOrigin::Synthetic) => {
+                            return Err(Fault::new(
+                                Code::Case,
+                                json!({
+                                    "case": c.id,
+                                    "reason": "synthetic_forbidden_in_sealed_test"
+                                }),
+                            ));
+                        }
+                        Some(CaseOrigin::PublicPreCutoff) | None => {
+                            return Err(Fault::new(
+                                Code::Case,
+                                json!({
+                                    "case": c.id,
+                                    "reason": "sealed_test_requires_post_cutoff_or_private_local"
+                                }),
+                            ));
+                        }
+                    }
+                    sealed_repos.insert(repo);
+                }
+            }
+        }
+
+        if let Some(overlap) = dev_repos.intersection(&sealed_repos).next() {
+            return Err(Fault::new(
+                Code::Leak,
+                json!({
+                    "at": "holdout.split_overlap",
+                    "source_repo_hash": overlap
+                }),
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate_case(&self, id: &str, mode: Mode) -> Res<&HoldoutCase> {
@@ -148,14 +290,87 @@ impl HoldoutManifest {
             })
     }
 
+    pub fn is_sealed_case(&self, id: &str) -> bool {
+        self.cases
+            .iter()
+            .any(|c| c.id == id && c.is_sealed())
+    }
+
     pub fn cases_by_mode(&self, mode: Mode) -> Vec<&HoldoutCase> {
         self.cases.iter().filter(|c| c.mode == mode).collect()
+    }
+
+    /// Returns only `dev` cases for `mode`, excluding `sealed_test` (`S0-SEAL`).
+    pub fn dev_cases(&self, mode: Mode) -> Vec<&HoldoutCase> {
+        self.cases
+            .iter()
+            .filter(|c| c.mode == mode && !c.is_sealed())
+            .collect()
+    }
+
+    /// Returns only `sealed_test` cases for `mode` (`S0-SEAL`).
+    pub fn sealed_test_cases(&self, mode: Mode) -> Vec<&HoldoutCase> {
+        self.cases
+            .iter()
+            .filter(|c| c.mode == mode && c.is_sealed())
+            .collect()
+    }
+
+    /// Deterministic repo-grouped rotating folds `(dev_train, dev_val)` over `dev` cases (`S0-SEAL`).
+    /// All cases sharing a `source_repo_hash` stay in the same fold so no repo leaks between train and val.
+    pub fn rotating_dev_fold(
+        &self,
+        mode: Mode,
+        k_folds: usize,
+        fold_idx: usize,
+    ) -> Res<(Vec<&HoldoutCase>, Vec<&HoldoutCase>)> {
+        if k_folds < 2 {
+            return Err(Fault::new(
+                Code::Input,
+                json!({ "at": "rotating_dev_fold", "k_folds": k_folds }),
+            ));
+        }
+        let dev = self.dev_cases(mode);
+        let repos: Vec<&str> = dev
+            .iter()
+            .map(|c| c.effective_repo_hash())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if repos.len() < k_folds {
+            return Err(Fault::new(
+                Code::Case,
+                json!({
+                    "at": "rotating_dev_fold",
+                    "repos": repos.len(),
+                    "k_folds": k_folds
+                }),
+            ));
+        }
+        let target_fold = fold_idx % k_folds;
+        let val_repos: BTreeSet<&str> = repos
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| idx % k_folds == target_fold)
+            .map(|(_, repo)| repo)
+            .collect();
+
+        let mut train = Vec::new();
+        let mut val = Vec::new();
+        for c in dev {
+            if val_repos.contains(c.effective_repo_hash()) {
+                val.push(c);
+            } else {
+                train.push(c);
+            }
+        }
+        Ok((train, val))
     }
 
     pub fn seed_k5_cases(&self) -> Vec<&HoldoutCase> {
         self.cases
             .iter()
-            .filter(|c| c.mode == Mode::Behavioral && c.seed_k5)
+            .filter(|c| c.mode == Mode::Behavioral && c.seed_k5 && !c.is_sealed())
             .collect()
     }
 }

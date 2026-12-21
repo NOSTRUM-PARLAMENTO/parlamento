@@ -12,7 +12,7 @@ use crate::fitness::{sanitize_unit, Fitness, Run};
 use crate::gates::require_plan14_gate;
 use crate::genome_v2::{AgentGenome, MIN_EPSILON};
 use crate::mutate::{Rng, Variant};
-use crate::store::Fossil;
+use crate::store::{Fossil, GuardReject};
 use crate::{Code, Fault, Res};
 
 /// Deterministic tabular feature row extracted from `lineage.jsonl`, `runs.jsonl`, and `fossils.jsonl` (`D14-01`).
@@ -34,6 +34,11 @@ pub struct FeatureRow {
     pub w: f64,
     pub cov: f64,
     pub tok: u64,
+    /// Deterministic D1-GUARD / fossil rejection counts for this variant (`Plan 035` MC-B2).
+    #[serde(default)]
+    pub guard_reject_count: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reject_by_reason: BTreeMap<String, u32>,
 }
 
 impl FeatureRow {
@@ -64,12 +69,32 @@ pub fn export_features(
     fossils: &[Fossil],
     runs: &[Run],
 ) -> Res<Vec<FeatureRow>> {
+    export_features_with_rejects(agent, living, fossils, runs, &[])
+}
+
+/// Extracts deterministic tabular features including `guard_rejects.jsonl` counts per variant (`Plan 035` MC-B2).
+pub fn export_features_with_rejects(
+    agent: &str,
+    living: &[Variant],
+    fossils: &[Fossil],
+    runs: &[Run],
+    rejects: &[GuardReject],
+) -> Res<Vec<FeatureRow>> {
     let mut by_hash: BTreeMap<&str, &Variant> = BTreeMap::new();
     for v in living {
         by_hash.insert(v.h.as_str(), v);
     }
     for f in fossils {
         by_hash.entry(f.v.h.as_str()).or_insert(&f.v);
+    }
+    let mut rejects_by_h: BTreeMap<&str, (u32, BTreeMap<String, u32>)> = BTreeMap::new();
+    for rej in rejects {
+        let entry = rejects_by_h.entry(rej.h.as_str()).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        *entry
+            .1
+            .entry(rej.reason.as_str().to_string())
+            .or_insert(0) += 1;
     }
     let mut rows = Vec::with_capacity(runs.len());
     for run in runs {
@@ -92,6 +117,10 @@ pub fn export_features(
             } else {
                 (0, "unknown".to_string(), 0, 0.0, 0)
             };
+        let (guard_reject_count, reject_by_reason) = rejects_by_h
+            .get(run.h.as_str())
+            .cloned()
+            .unwrap_or_default();
         let row = FeatureRow {
             agent: agent.to_string(),
             h: run.h.clone(),
@@ -112,6 +141,8 @@ pub fn export_features(
             w: if run.win { 1.0 } else { 0.0 },
             cov: sanitize_unit(run.cov),
             tok: run.tok,
+            guard_reject_count,
+            reject_by_reason,
         };
         let line = serde_json::to_string(&row).map_err(|e| Fault::new(Code::Io, e.to_string()))?;
         if parlamento_guard::contains_secret_content(&line)

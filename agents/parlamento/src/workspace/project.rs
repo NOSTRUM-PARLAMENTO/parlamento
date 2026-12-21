@@ -215,8 +215,13 @@ pub fn start_session(
         grill: None,
     };
     write_new(&session.task_path, prompt)?;
+    let project_name = project
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string());
     let artifact = serde_json::to_string_pretty(&serde_json::json!({
-        "projectPath": session.project_path,
+        "projectName": project_name,
         "scope": SCOPE,
         "rules": rules,
         "inventory": inventory,

@@ -530,7 +530,7 @@ pub fn guard_session(session: &mut Session) -> Result<GuardSessionOutput, String
     ensure_open(session)?;
     let task = fs::read_to_string(&session.task_path).map_err(|error| error.to_string())?;
     let artifact = fs::read_to_string(&session.artifact_path).map_err(|error| error.to_string())?;
-    let report = guard::scan_session(&task, &artifact);
+    let report = guard::scan_session(&task, &artifact, Some(&session.project_path));
     let lines = finding_lines(&report.findings);
 
     record_attempt(session, Chamber::Guard)?;

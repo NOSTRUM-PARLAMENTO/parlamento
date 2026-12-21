@@ -103,6 +103,9 @@ pub fn describe_behavior(genome: &AgentGenome, fitness: &Fitness) -> CellCoord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Elite {
     pub h: String,
+    /// Verifiable parent genome hash (`Plan 035` MC-B2); `None` only for Gen 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
     pub cell: usize,
     pub coord: CellCoord,
     pub mode: Mode,
@@ -139,7 +142,17 @@ impl MapElitesArchive {
     /// Inserts a `replay` evaluation into Level 1.
     /// Anti-Goodhart invariant: `replay` zeroes `a` and `w` inside the Level-1 record so a 0-token
     /// verifier can only grant eligibility (`el`) and efficiency (`ef`), never behavioral win-rate.
-    pub fn insert_replay(&mut self, genome: AgentGenome, mut fitness: Fitness) -> bool {
+    pub fn insert_replay(&mut self, genome: AgentGenome, fitness: Fitness) -> bool {
+        self.insert_replay_with_parent(genome, fitness, None)
+    }
+
+    /// Inserts a `replay` evaluation into Level 1 recording its verifiable `parent_id` (`MC-B2`).
+    pub fn insert_replay_with_parent(
+        &mut self,
+        genome: AgentGenome,
+        mut fitness: Fitness,
+        parent_id: Option<String>,
+    ) -> bool {
         fitness.a = 0.0;
         fitness.w = 0.0;
         let coord = describe_behavior(&genome, &fitness);
@@ -147,6 +160,7 @@ impl MapElitesArchive {
         let h = genome.hash();
         let candidate = Elite {
             h,
+            parent_id,
             cell,
             coord,
             mode: Mode::Replay,
@@ -165,11 +179,22 @@ impl MapElitesArchive {
 
     /// Inserts a `behavioral` holdout evaluation into Level 2.
     pub fn insert_behavioral(&mut self, genome: AgentGenome, fitness: Fitness) -> bool {
+        self.insert_behavioral_with_parent(genome, fitness, None)
+    }
+
+    /// Inserts a `behavioral` holdout evaluation into Level 2 recording its verifiable `parent_id` (`MC-B2`).
+    pub fn insert_behavioral_with_parent(
+        &mut self,
+        genome: AgentGenome,
+        fitness: Fitness,
+        parent_id: Option<String>,
+    ) -> bool {
         let coord = describe_behavior(&genome, &fitness);
         let cell = coord.cell_id();
         let h = genome.hash();
         let candidate = Elite {
             h,
+            parent_id,
             cell,
             coord,
             mode: Mode::Behavioral,
