@@ -227,6 +227,16 @@ fn opt_u8(args: &Value, key: &str) -> Result<Option<u8>, String> {
     }
 }
 
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("Valor inválido para `{key}`: se esperaba un entero no negativo")),
+    }
+}
+
 fn opt_string_vec(args: &Value, key: &str) -> Result<Vec<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -322,6 +332,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 opt_str(args, "used_harness"),
                 opt_str(args, "used_model"),
                 opt_str(args, "used_family"),
+                opt_u64(args, "used_tokens")?,
             )?;
             let mut session = load_session(session_dir)?;
             ensure_open(&session)?;
@@ -582,6 +593,11 @@ fn tool_definitions() -> Value {
                     "used_family": {
                         "type": "string",
                         "description": "Familia del modelo que respondió."
+                    },
+                    "used_tokens": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Tokens totales que reporta tu cliente para esta cámara (input+output). Opcional; alimenta Ordalía y la telemetría"
                     }
                 },
                 "required": ["session_dir", "chamber"]

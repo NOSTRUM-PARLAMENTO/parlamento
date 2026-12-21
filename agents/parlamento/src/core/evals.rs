@@ -68,6 +68,7 @@ pub struct ChamberEval {
 
 pub const UNKNOWN_MODEL: &str = "unknown";
 pub const MAX_MODEL_NAME_CHARS: usize = 64;
+pub const MAX_DECLARED_TOKENS: u64 = 10_000_000;
 
 /// The model that answered. Declared by the client; `ChamberEval::model` is the assigned one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +77,9 @@ pub struct UsedModel {
     pub model: String,
     pub family: String,
     pub self_reported: bool,
+    /// Total tokens (input+output) the client reports for this chamber.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 
 impl Default for UsedModel {
@@ -85,6 +89,7 @@ impl Default for UsedModel {
             model: UNKNOWN_MODEL.into(),
             family: UNKNOWN_MODEL.into(),
             self_reported: false,
+            tokens: None,
         }
     }
 }
@@ -94,9 +99,15 @@ impl UsedModel {
         harness: Option<&str>,
         model: Option<&str>,
         family: Option<&str>,
+        tokens: Option<u64>,
     ) -> Result<Option<Self>, String> {
-        if harness.is_none() && model.is_none() && family.is_none() {
+        if harness.is_none() && model.is_none() && family.is_none() && tokens.is_none() {
             return Ok(None);
+        }
+        if let Some(count) = tokens.filter(|count| *count > MAX_DECLARED_TOKENS) {
+            return Err(format!(
+                "used_tokens supera el máximo de {MAX_DECLARED_TOKENS} ({count})"
+            ));
         }
         let field = |name: &str, value: Option<&str>| {
             let value = value.unwrap_or(UNKNOWN_MODEL).trim();
@@ -108,6 +119,7 @@ impl UsedModel {
             model: field("used_model", model)?,
             family: field("used_family", family)?,
             self_reported: true,
+            tokens,
         }))
     }
 }
@@ -363,6 +375,50 @@ pub struct ChamberReportSummary {
     pub parse_failure_rate: f64,
     pub rule_rejections: usize,
     pub rule_rejection_rate: f64,
+    #[serde(default)]
+    pub declared_tokens: u64,
+    #[serde(default)]
+    pub tokens_reported: usize,
+}
+
+/// Tokens declared by the client, summed per session over its chambers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TokenReportSummary {
+    pub sessions_with_tokens: usize,
+    pub total_sessions: usize,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_per_session: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_per_session: Option<f64>,
+}
+
+/// Sum of the tokens declared by the chambers of a record; `None` if none declared.
+pub fn session_tokens(record: &EvalRecord) -> Option<u64> {
+    record
+        .chambers
+        .iter()
+        .filter_map(|item| item.used.tokens)
+        .reduce(|total, count| total.saturating_add(count))
+}
+
+fn summarize_tokens(per_session: &mut [u64], total_sessions: usize) -> TokenReportSummary {
+    per_session.sort_unstable();
+    let total_tokens = per_session.iter().fold(0u64, |acc, n| acc.saturating_add(*n));
+    let count = per_session.len();
+    let round2 = |value: f64| (value * 100.0).round() / 100.0;
+    let median_per_session = match count {
+        0 => None,
+        n if n % 2 == 1 => Some(per_session[n / 2] as f64),
+        n => Some(round2((per_session[n / 2 - 1] as f64 + per_session[n / 2] as f64) / 2.0)),
+    };
+    TokenReportSummary {
+        sessions_with_tokens: count,
+        total_sessions,
+        total_tokens,
+        mean_per_session: (count > 0).then(|| round2(total_tokens as f64 / count as f64)),
+        median_per_session,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -376,6 +432,8 @@ pub struct EvalReport {
     pub chambers: Vec<ChamberReportSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub average_rating: Option<f64>,
+    #[serde(default)]
+    pub tokens: TokenReportSummary,
     pub suggestions: Vec<String>,
 }
 
@@ -402,6 +460,7 @@ pub fn summarize_evals(records: &[EvalRecord], project_hash_filter: Option<&str>
     let mut chamber_acc: BTreeMap<(usize, String), ChamberReportSummary> = BTreeMap::new();
     let mut rating_sum = 0usize;
     let mut rating_count = 0usize;
+    let mut tokens_per_session = Vec::new();
 
     let mut last: BTreeMap<&str, &EvalRecord> = BTreeMap::new();
     let mut feedback: BTreeMap<&str, &UserFeedback> = BTreeMap::new();
@@ -458,6 +517,7 @@ pub fn summarize_evals(records: &[EvalRecord], project_hash_filter: Option<&str>
             }
         }
 
+        tokens_per_session.extend(session_tokens(record));
         for item in &record.chambers {
             let order = Chamber::ALL
                 .iter()
@@ -473,7 +533,13 @@ pub fn summarize_evals(records: &[EvalRecord], project_hash_filter: Option<&str>
                 parse_failure_rate: 0.0,
                 rule_rejections: 0,
                 rule_rejection_rate: 0.0,
+                declared_tokens: 0,
+                tokens_reported: 0,
             });
+            if let Some(count) = item.used.tokens {
+                entry.declared_tokens = entry.declared_tokens.saturating_add(count);
+                entry.tokens_reported += 1;
+            }
             entry.sessions += 1;
             entry.attempts += item.attempts;
             entry.parse_failures += item.parse_failures;
@@ -571,6 +637,7 @@ pub fn summarize_evals(records: &[EvalRecord], project_hash_filter: Option<&str>
         rules,
         chambers,
         average_rating,
+        tokens: summarize_tokens(&mut tokens_per_session, last.len()),
         suggestions,
     }
 }
@@ -813,5 +880,47 @@ mod tests {
             .suggestions
             .iter()
             .any(|s| s.contains("Voto Constructivo")));
+    }
+
+    #[test]
+    fn used_model_declared_accepts_tokens_alone_and_rejects_excess() {
+        let used = UsedModel::declared(None, None, None, Some(1_200))
+            .expect("valid")
+            .expect("some");
+        assert_eq!(used.model, UNKNOWN_MODEL);
+        assert_eq!(used.tokens, Some(1_200));
+        assert!(UsedModel::declared(None, None, None, None).unwrap().is_none());
+        let error = UsedModel::declared(None, None, None, Some(MAX_DECLARED_TOKENS + 1)).unwrap_err();
+        assert!(error.contains("used_tokens"));
+    }
+
+    #[test]
+    fn summarize_evals_reports_declared_tokens_per_session_and_chamber() {
+        let with_tokens = |id: &str, lower: Option<u64>, senate: Option<u64>| {
+            let mut record = sample_record();
+            record.session_id = id.into();
+            record.chambers[0].used.tokens = lower;
+            record.chambers[1].used.tokens = senate;
+            record
+        };
+        let records = vec![
+            with_tokens("a", Some(1_000), Some(2_000)),
+            with_tokens("b", Some(4_000), None),
+            with_tokens("c", Some(10_000), Some(10_000)),
+            with_tokens("d", None, None),
+        ];
+        let report = summarize_evals(&records, None);
+        assert_eq!(report.tokens.sessions_with_tokens, 3);
+        assert_eq!(report.tokens.total_sessions, 4);
+        assert_eq!(report.tokens.total_tokens, 27_000);
+        assert_eq!(report.tokens.mean_per_session, Some(9_000.0));
+        assert_eq!(report.tokens.median_per_session, Some(4_000.0));
+        let lh = report
+            .chambers
+            .iter()
+            .find(|c| c.chamber == Chamber::LowerHouse)
+            .expect("lower house");
+        assert_eq!(lh.declared_tokens, 15_000);
+        assert_eq!(lh.tokens_reported, 3);
     }
 }

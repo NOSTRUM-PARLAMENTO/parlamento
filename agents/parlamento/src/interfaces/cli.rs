@@ -81,6 +81,10 @@ fn execute() -> Result<i32, String> {
         return run_adr(&args[1..]);
     }
 
+    if command == "telemetry" {
+        return run_telemetry(&args[1..]);
+    }
+
     if command == "rules" {
         return run_rules(&args[1..]);
     }
@@ -123,7 +127,7 @@ parlamento install\n\
 parlamento guard <directorio> [--publish]\n\
 parlamento session <carpeta> grill [--objetivo \"..\"] [--intocable \"..\"] [--libre \"..\"] [--vara \"..\"] [--entrega \"..\"] [--skip \"<motivo>\"]\n\
 parlamento session <carpeta> prepare <cámara> [skills...]\n\
-parlamento session <carpeta> accept <cámara> <respuesta.txt> [--used-harness <h>] [--used-model <m>] [--used-family <f>]\n\
+parlamento session <carpeta> accept <cámara> <respuesta.txt> [--used-harness <h>] [--used-model <m>] [--used-family <f>] [--used-tokens <n>]\n\
 parlamento session <carpeta> guard [--publish]\n\
 parlamento session <carpeta> status\n\
 parlamento session <carpeta> promulgate [proyecto] [--date YYYY-MM-DD] [--dry-run] [--option <id>] [--rating 1-5] [--track-fit too_light|right|too_heavy] [--feedback \"<nota>\"]\n\
@@ -135,6 +139,7 @@ parlamento init --graph [proyecto]
 parlamento check [proyecto] [--paths a,b]
 parlamento cervantes <check <archivo|--commit-msg <msg>>|hook|rewrite <archivo> [--backend claude|cursor] [--apply]|install-hooks [--bin <ruta>] [--dry-run]>
 parlamento evals report [--project <ruta|hash>] [--file <ruta-evals.jsonl>]
+parlamento telemetry <status|on|off|show|export|purge>
 parlamento verify-receipt <carpeta-de-sesión>/decree.receipt.json
 parlamento export <repo> --out <dir> [--dry-run] [--receipt <ruta>] [--manifest <ruta>]"
     );
@@ -204,6 +209,22 @@ fn run_darwin(args: &[String]) -> Result<i32, String> {
     };
     println!("{out}");
     Ok(code)
+}
+
+fn run_telemetry(args: &[String]) -> Result<i32, String> {
+    use crate::workspace::telemetry;
+    let dir = telemetry::telemetry_dir()?;
+    let text = match args.first().map(String::as_str).unwrap_or("status") {
+        "status" => telemetry::status(&dir),
+        "on" => telemetry::set_enabled(&dir, true)?,
+        "off" => telemetry::set_enabled(&dir, false)?,
+        "show" => telemetry::show(&dir)?,
+        "export" => telemetry::export(&dir)?,
+        "purge" => telemetry::purge(&dir)?,
+        _ => return Err("Uso: parlamento telemetry <status|on|off|show|export|purge>".into()),
+    };
+    println!("{text}");
+    Ok(0)
 }
 
 fn run_adr(args: &[String]) -> Result<i32, String> {
@@ -443,21 +464,27 @@ fn run_accept(session: &mut Session, args: &[String]) -> Result<i32, String> {
     let (Some(chamber_name), Some(response_path)) = (args.first(), args.get(1)) else {
         return Err("Uso: parlamento session <carpeta> accept <cámara> <respuesta.txt>".into());
     };
-    let (mut harness, mut model, mut family) = (None, None, None);
+    let (mut harness, mut model, mut family, mut tokens) = (None, None, None, None);
     let mut options = args[2..].iter();
     while let Some(flag) = options.next() {
+        let value = options
+            .next()
+            .ok_or_else(|| format!("Falta el valor tras {flag}"))?;
         let slot = match flag.as_str() {
             "--used-harness" => &mut harness,
             "--used-model" => &mut model,
             "--used-family" => &mut family,
+            "--used-tokens" => {
+                tokens = Some(value.parse::<u64>().map_err(|_| {
+                    format!("--used-tokens espera un entero no negativo, recibido: {value}")
+                })?);
+                continue;
+            }
             other => return Err(format!("Opción desconocida en accept: {other}")),
         };
-        let value = options
-            .next()
-            .ok_or_else(|| format!("Falta el valor tras {flag}"))?;
         *slot = Some(value.as_str());
     }
-    let used = UsedModel::declared(harness, model, family)?;
+    let used = UsedModel::declared(harness, model, family, tokens)?;
     let raw = fs::read_to_string(response_path).map_err(|error| error.to_string())?;
     let next = service::accept_raw(session, chamber_name, &raw, used)?;
     println!(

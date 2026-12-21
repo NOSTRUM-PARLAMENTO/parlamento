@@ -558,6 +558,7 @@ pub fn guard_session(session: &mut Session) -> Result<GuardSessionOutput, String
         )?;
         let evals_path = resolve_evals_path(Path::new(&session.directory));
         append_eval_record(&evals_path, &record)?;
+        crate::workspace::telemetry::record_session(&record);
     }
 
     Ok(GuardSessionOutput {
@@ -638,6 +639,7 @@ pub fn promulgate_session(
     )?;
     let evals_path = resolve_evals_path(Path::new(&session.directory));
     append_eval_record(&evals_path, &record)?;
+    crate::workspace::telemetry::record_session(&record);
     Ok(report)
 }
 
@@ -693,6 +695,7 @@ pub fn close_session(
     )?;
     let evals_path = resolve_evals_path(Path::new(&session.directory));
     append_eval_record(&evals_path, &record)?;
+    crate::workspace::telemetry::record_session(&record);
     update_state(session, "aborted")?;
     Ok(record)
 }
