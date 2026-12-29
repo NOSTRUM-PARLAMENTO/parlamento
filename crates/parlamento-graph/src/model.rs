@@ -58,11 +58,14 @@ pub struct Decision {
 
 impl Decision {
     pub fn is_active(&self) -> bool {
-        let lower = self.status.trim().to_ascii_lowercase();
-        matches!(lower.as_str(), "aceptado" | "accepted" | "propuesto" | "proposed")
+        let s = self.status.trim();
+        s.eq_ignore_ascii_case("aceptado")
+            || s.eq_ignore_ascii_case("accepted")
+            || s.eq_ignore_ascii_case("propuesto")
+            || s.eq_ignore_ascii_case("proposed")
     }
 
-    pub fn summary_line(&self) -> String {
+    pub(crate) fn summary_slice(&self) -> (&str, bool) {
         let first = self
             .decision
             .lines()
@@ -75,9 +78,21 @@ impl Decision {
             while !trimmed.is_char_boundary(end) {
                 end -= 1;
             }
-            format!("{}...", &trimmed[..end])
+            (&trimmed[..end], true)
         } else {
-            trimmed.to_string()
+            (trimmed, false)
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        let (slice, ellipsis) = self.summary_slice();
+        if ellipsis {
+            let mut out = String::with_capacity(slice.len() + 3);
+            out.push_str(slice);
+            out.push_str("...");
+            out
+        } else {
+            slice.to_string()
         }
     }
 }
@@ -138,21 +153,16 @@ pub struct Graph {
 impl Graph {
     pub fn canonicalize(&mut self) {
         for decision in self.decisions.values_mut() {
-            decision.tags.sort();
-            decision.tags.dedup();
+            sort_and_dedup_if_needed(&mut decision.tags);
         }
         for module in self.modules.values_mut() {
-            module.paths.sort();
-            module.paths.dedup();
-            module.tags.sort();
-            module.tags.dedup();
+            sort_and_dedup_if_needed(&mut module.paths);
+            sort_and_dedup_if_needed(&mut module.tags);
         }
         for inv in self.invariants.values_mut() {
-            inv.tags.sort();
-            inv.tags.dedup();
+            sort_and_dedup_if_needed(&mut inv.tags);
         }
-        self.edges.sort();
-        self.edges.dedup();
+        sort_and_dedup_if_needed(&mut self.edges);
     }
 
     pub fn canonical_toml(&self) -> Result<String, String> {
@@ -182,6 +192,14 @@ pub struct Manifest {
 
 fn default_wasm_path() -> String {
     ".parlamento/rules.wasm".to_string()
+}
+
+pub(crate) fn sort_and_dedup_if_needed<T: Ord>(v: &mut Vec<T>) {
+    if v.len() <= 1 || v.windows(2).all(|w| w[0] < w[1]) {
+        return;
+    }
+    v.sort();
+    v.dedup();
 }
 
 pub fn hex_lower(bytes: &[u8]) -> String {

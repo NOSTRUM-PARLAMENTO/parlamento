@@ -1,6 +1,10 @@
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -9,11 +13,100 @@ use serde_json::json;
 use crate::archive::{Elite, MapElitesArchive};
 use crate::budget::Mode;
 use crate::fitness::{Fitness, Run};
+use crate::gates::GenerationScore;
 use crate::mutate::Variant;
+use crate::perturb::reject_adversarial_runs;
 use crate::{Code, Fault, Res};
 
 pub const DEFAULT_FOSSIL_CAP: usize = 256;
 pub const GUARD_REJECTS_FILE: &str = "guard_rejects.jsonl";
+pub const GENERATIONS_FILE: &str = "generations.jsonl";
+const LOCK_FILE: &str = ".darwin.lock";
+const STALE_LOCK_SECS: u64 = 60;
+const LOCK_TIMEOUT_MS: u64 = 30_000;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn process_locks() -> &'static Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Portable exclusive directory lock (`Plan 038` T1, MSRV 1.82 compatible, Unix + Windows).
+/// Serializes threads in-process via a per-directory `Mutex` and processes via atomic
+/// `create_new(true)` on `.darwin.lock` with bounded backoff and stale-lock recovery.
+pub(crate) fn with_dir_lock<T, F>(dir: &Path, f: F) -> Res<T>
+where
+    F: FnOnce() -> Res<T>,
+{
+    fs::create_dir_all(dir).map_err(io)?;
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_mutex = {
+        let mut map = process_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _thread_guard = dir_mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let lock_path = dir.join(LOCK_FILE);
+    let mut waited_ms: u64 = 0;
+    let mut backoff_ms: u64 = 1;
+    let _file_guard = loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(file, "pid={} ts={}", std::process::id(), ts);
+                break FileLockGuard { path: lock_path };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if let Ok(age) = SystemTime::now().duration_since(modified) {
+                            if age.as_secs() >= STALE_LOCK_SECS {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if waited_ms >= LOCK_TIMEOUT_MS {
+                    return Err(Fault::new(
+                        Code::Io,
+                        format!("timed out waiting for exclusive lock {}", lock_path.display()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                waited_ms = waited_ms.saturating_add(backoff_ms);
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
+            Err(err) => return Err(io(err)),
+        }
+    };
+
+    f()
+}
 
 /// Deterministic rejection / fossil cause enum persisted in `guard_rejects.jsonl` (`Plan 035` MC-B2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,7 +231,9 @@ impl Store {
             .collect()
     }
 
-    fn write<T: Serialize>(&self, name: &str, items: &[T]) -> Res<()> {
+    /// Writes `items` atomically via a writer-unique temp file + `sync_all()` + `rename` + Unix dir fsync.
+    /// Must only be called while holding [`with_dir_lock`] on `self.root` (`Plan 038` T1).
+    fn write_unlocked<T: Serialize>(&self, name: &str, items: &[T]) -> Res<()> {
         let mut text = String::new();
         for item in items {
             let line = serde_json::to_string(item).map_err(io)?;
@@ -152,9 +247,36 @@ impl Store {
             text.push_str(&line);
             text.push('\n');
         }
-        let temp = self.path(&format!("{name}.tmp"));
-        fs::write(&temp, text).map_err(io)?;
-        fs::rename(&temp, self.path(name)).map_err(io)
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp = self.path(&format!("{name}.{}.{seq}.{nanos}.tmp", std::process::id()));
+        {
+            let mut file = File::create(&temp).map_err(io)?;
+            file.write_all(text.as_bytes()).map_err(io)?;
+            file.sync_all().map_err(io)?;
+        }
+        fs::rename(&temp, self.path(name)).map_err(io)?;
+        #[cfg(unix)]
+        if let Ok(dir_file) = File::open(&self.root) {
+            let _ = dir_file.sync_all();
+        }
+        self.cleanup_orphan_temps_unlocked();
+        Ok(())
+    }
+
+    /// Removes orphaned `*.tmp` files left by crashed writers. Safe because caller holds `with_dir_lock`.
+    fn cleanup_orphan_temps_unlocked(&self) {
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 
     pub fn living(&self) -> Res<Vec<Variant>> {
@@ -179,22 +301,24 @@ impl Store {
 
     /// Idempotent: a hash already alive is not born twice. Refuses to resurrect extinct fossils (`DH-01`).
     pub fn born(&self, variants: &[Variant]) -> Res<()> {
-        let extinct = self.fossil_hashes()?;
-        for variant in variants {
-            if extinct.contains(&variant.h) {
-                return Err(Fault::new(
-                    Code::Viable,
-                    json!({ "h": variant.h, "reason": "fossil_resurrection" }),
-                ));
+        with_dir_lock(&self.root, || {
+            let extinct = self.fossil_hashes()?;
+            for variant in variants {
+                if extinct.contains(&variant.h) {
+                    return Err(Fault::new(
+                        Code::Viable,
+                        json!({ "h": variant.h, "reason": "fossil_resurrection" }),
+                    ));
+                }
             }
-        }
-        let mut living = self.living()?;
-        for variant in variants {
-            if !living.iter().any(|v| v.h == variant.h) {
-                living.push(variant.clone());
+            let mut living = self.living()?;
+            for variant in variants {
+                if !living.iter().any(|v| v.h == variant.h) {
+                    living.push(variant.clone());
+                }
             }
-        }
-        self.write("lineage.jsonl", &living)
+            self.write_unlocked("lineage.jsonl", &living)
+        })
     }
 
     pub fn runs(&self, h: &str) -> Res<Vec<Run>> {
@@ -209,16 +333,32 @@ impl Store {
         self.read("runs.jsonl")
     }
 
-    /// A rerun of the same (variant, mode, case) replaces the previous record.
+    /// Persists runs under exclusive lock (`Plan 038` T1+T2):
+    /// - When `run_id` is `Some`, deduplicates by `run_id`.
+    /// - When `run_id` is `None`, deduplicates by `(h, m, case, rep)` so distinct repetitions coexist
+    ///   while preserving exact backward compatibility for legacy `rep = 0` runs.
+    ///
+    /// Fails closed with `E_LEAK` on any adversarial or synthetic case (`Plan 044` AW-00): this is the
+    /// only writer of `runs.jsonl`, so the main fitness, gates and promotion never read one.
     pub fn record(&self, runs: &[Run]) -> Res<()> {
-        let mut all: Vec<Run> = self.read("runs.jsonl")?;
-        all.retain(|old| {
-            !runs
-                .iter()
-                .any(|new| new.h == old.h && new.m == old.m && new.case == old.case)
-        });
-        all.extend_from_slice(runs);
-        self.write("runs.jsonl", &all)
+        reject_adversarial_runs(runs)?;
+        with_dir_lock(&self.root, || {
+            let mut all: Vec<Run> = self.read("runs.jsonl")?;
+            all.retain(|old| {
+                !runs.iter().any(|new| match (&new.run_id, &old.run_id) {
+                    (Some(nid), Some(oid)) => nid == oid,
+                    (Some(_), None) => false,
+                    (None, _) => {
+                        new.h == old.h
+                            && new.m == old.m
+                            && new.case == old.case
+                            && new.rep == old.rep
+                    }
+                })
+            });
+            all.extend_from_slice(runs);
+            self.write_unlocked("runs.jsonl", &all)
+        })
     }
 
     /// Moves the loser from the lineage to the fossil record and prunes the oldest fossils over the cap.
@@ -226,7 +366,7 @@ impl Store {
         self.extinct_with_reg(loser, winner, fitness, Vec::new())
     }
 
-    /// Moves the loser to the fossil record along with paired regressions (`DH-02`).
+    /// Moves the loser to the fossil record along with paired regressions (`DH-02`) under one exclusive lock.
     pub fn extinct_with_reg(
         &self,
         loser: &str,
@@ -234,22 +374,24 @@ impl Store {
         fitness: Option<Fitness>,
         reg: Vec<String>,
     ) -> Res<()> {
-        let mut living = self.living()?;
-        let Some(index) = living.iter().position(|v| v.h == loser) else {
-            return Ok(());
-        };
-        let variant = living.remove(index);
-        let mut fossils = self.fossils()?;
-        fossils.push(Fossil {
-            v: variant,
-            by: winner.to_string(),
-            f: fitness,
-            reg,
-        });
-        let excess = fossils.len().saturating_sub(self.cap);
-        fossils.drain(..excess);
-        self.write("fossils.jsonl", &fossils)?;
-        self.write("lineage.jsonl", &living)
+        with_dir_lock(&self.root, || {
+            let mut living = self.living()?;
+            let Some(index) = living.iter().position(|v| v.h == loser) else {
+                return Ok(());
+            };
+            let variant = living.remove(index);
+            let mut fossils = self.fossils()?;
+            fossils.push(Fossil {
+                v: variant,
+                by: winner.to_string(),
+                f: fitness,
+                reg,
+            });
+            let excess = fossils.len().saturating_sub(self.cap);
+            fossils.drain(..excess);
+            self.write_unlocked("fossils.jsonl", &fossils)?;
+            self.write_unlocked("lineage.jsonl", &living)
+        })
     }
 
     pub fn load_archive(&self) -> Res<MapElitesArchive> {
@@ -269,9 +411,11 @@ impl Store {
     }
 
     pub fn save_archive(&self, archive: &MapElitesArchive) -> Res<()> {
-        let mut items: Vec<Elite> = archive.replay.values().cloned().collect();
-        items.extend(archive.behavioral.values().cloned());
-        self.write("archive.jsonl", &items)
+        with_dir_lock(&self.root, || {
+            let mut items: Vec<Elite> = archive.replay.values().cloned().collect();
+            items.extend(archive.behavioral.values().cloned());
+            self.write_unlocked("archive.jsonl", &items)
+        })
     }
 
     /// Reads deterministic guard/fossil rejection telemetry from `guard_rejects.jsonl` (`MC-B2`).
@@ -289,9 +433,25 @@ impl Store {
         if rejects.is_empty() {
             return Ok(());
         }
-        let mut all = self.guard_rejects()?;
-        all.extend_from_slice(rejects);
-        self.write(GUARD_REJECTS_FILE, &all)
+        with_dir_lock(&self.root, || {
+            let mut all = self.guard_rejects()?;
+            all.extend_from_slice(rejects);
+            self.write_unlocked(GUARD_REJECTS_FILE, &all)
+        })
+    }
+
+    /// Reads generation history persisted for the anti-Goodhart circuit breaker (`Plan 038` T5).
+    pub fn generations(&self) -> Res<Vec<GenerationScore>> {
+        self.read(GENERATIONS_FILE)
+    }
+
+    /// Appends one `GenerationScore` to `generations.jsonl` atomically under exclusive lock (`Plan 038` T5).
+    pub fn record_generation(&self, score: GenerationScore) -> Res<()> {
+        with_dir_lock(&self.root, || {
+            let mut all = self.generations()?;
+            all.push(score);
+            self.write_unlocked(GENERATIONS_FILE, &all)
+        })
     }
 
     /// Verifies lineage `parent_id` integrity across `lineage.jsonl`, `fossils.jsonl`, and `archive.jsonl` (`MC-B2`).
@@ -383,4 +543,42 @@ impl Store {
             verified_links,
         })
     }
+
+    /// Reads all runs and applies the unified Dev behavioral boundary (`Plan 047` DN-00).
+    pub fn dev_behavioral_runs(&self, sealed: &BTreeSet<String>) -> Res<Vec<Run>> {
+        dev_behavioral_runs(&self.all_runs()?, sealed)
+    }
+}
+
+/// Unified Dev behavioral run boundary (`Plan 047` DN-00):
+/// - Fails closed with `Code::Leak` if any adversarial case ID (`adv-*`, `synthetic:*`) is present.
+/// - Silently filters to `Mode::Behavioral`, `beh-dev-*` prefix, and `!sealed.contains(case)`.
+pub fn dev_behavioral_runs(runs: &[Run], sealed: &BTreeSet<String>) -> Res<Vec<Run>> {
+    reject_adversarial_runs(runs)?;
+    Ok(runs
+        .iter()
+        .filter(|r| {
+            r.m == Mode::Behavioral
+                && r.case.starts_with("beh-dev-")
+                && !sealed.contains(&r.case)
+        })
+        .cloned()
+        .collect())
+}
+
+/// Strict Dev behavioral run boundary (`Plan 047` DN-00):
+/// fails closed with `Code::Leak` on both adversarial IDs and any `sealed` case present in `runs`.
+pub fn dev_behavioral_runs_strict(runs: &[Run], sealed: &BTreeSet<String>) -> Res<Vec<Run>> {
+    reject_adversarial_runs(runs)?;
+    if let Some(leaked) = runs.iter().find(|r| sealed.contains(&r.case)) {
+        return Err(Fault::new(
+            Code::Leak,
+            json!({ "case": leaked.case, "reason": "sealed_case" }),
+        ));
+    }
+    Ok(runs
+        .iter()
+        .filter(|r| r.m == Mode::Behavioral && r.case.starts_with("beh-dev-"))
+        .cloned()
+        .collect())
 }

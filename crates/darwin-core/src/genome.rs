@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{Code, Fault, Res};
 
@@ -124,11 +123,12 @@ impl Genome {
         Ok(out)
     }
 
+    /// Structural complexity cost (active skill-chamber bindings) used for parsimony tie-breaking.
+    pub fn complexity_cost(&self) -> usize {
+        self.expr.values().map(BTreeSet::len).sum()
+    }
+
     pub fn hash(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::archive::hash_genome(self)
     }
 }

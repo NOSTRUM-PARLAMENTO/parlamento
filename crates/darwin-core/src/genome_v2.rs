@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::genome::{Genome, Niche, Seat, LOCI};
 use crate::guard::Breach;
-use crate::mutate::Rng;
+use crate::mutate::{build_merged, flips_count, merged_differs, nth_flip, CoinBits, Rng};
 use crate::{Code, Fault, Res};
 
 /// Hard lower bound on exploration rate: Darwin can never collapse to greedy exploitation.
@@ -332,12 +331,17 @@ impl AgentGenome {
         }
     }
 
+    /// Structural complexity cost (active skill bindings + debate overhead) for parsimony tie-breaking.
+    pub fn complexity_cost(&self) -> usize {
+        let skills: usize = self.expr.values().map(BTreeSet::len).sum();
+        let debate = self.colosseum.as_ref().map_or(0, |col| {
+            usize::from(col.rounds.saturating_sub(1)) + usize::from(col.format.rigor_level())
+        });
+        skills + debate
+    }
+
     pub fn hash(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::archive::hash_agent_genome(self)
     }
 
     pub fn is_valid(&self) -> bool {
@@ -350,8 +354,80 @@ impl AgentGenome {
     pub fn mutate_v2(&self, niche: &Niche, rng: &mut Rng) -> Option<Self> {
         let meta = self.meta.unwrap_or_default().clamped();
         let steps = meta.step_scale as usize;
+
+        // Fast path for `step_scale == 1`: defer cloning `self` until a valid change occurs.
+        if steps == 1 {
+            let roll = (rng.below(100) as f64) / 100.0;
+            if roll < meta.colosseum_rate {
+                let base_col = self.colosseum.clone().unwrap_or_default();
+                if let Some((next_col, _)) = base_col.mutate_point(rng) {
+                    if !next_col.is_valid() || !self.meta.as_ref().is_none_or(MetaLocus::is_valid) {
+                        return None;
+                    }
+                    if self.colosseum.as_ref() == Some(&next_col) {
+                        return None;
+                    }
+                    let mut child = self.clone();
+                    child.colosseum = Some(next_col);
+                    return Some(child);
+                }
+            }
+            if rng.below(100) < 15 {
+                let next_meta = meta.mutate(rng);
+                if self.meta != Some(next_meta) {
+                    if !self.colosseum.as_ref().is_none_or(ColosseumGenome::is_valid)
+                        || !next_meta.is_valid()
+                    {
+                        return None;
+                    }
+                    let mut child = self.clone();
+                    child.meta = Some(next_meta);
+                    return Some(child);
+                }
+            }
+            let total_flips = flips_count(niche);
+            if total_flips > 0 && rng.below(2) == 0 {
+                let (skill, chamber) = nth_flip(niche, rng.below(total_flips))?;
+                if !self.is_valid() {
+                    return None;
+                }
+                let mut child = self.clone();
+                let set = match child.expr.get_mut(skill.as_str()) {
+                    Some(set) => set,
+                    None => child.expr.entry(skill.clone()).or_default(),
+                };
+                if !set.remove(chamber.as_str()) {
+                    set.insert(chamber.clone());
+                }
+                return Some(child);
+            }
+            let n = self.seats.len();
+            if n >= 2 {
+                let i = rng.below(n);
+                let j = rng.below(n);
+                if i != j {
+                    let (lo, hi) = (i.min(j), i.max(j));
+                    let mut vals = self.seats.values();
+                    let a = vals.nth(lo)?;
+                    let b = vals.nth(hi - lo - 1)?;
+                    if a == b || !self.is_valid() {
+                        return None;
+                    }
+                    let mut child = self.clone();
+                    let mut mvals = child.seats.values_mut();
+                    let ma = mvals.nth(lo)?;
+                    let mb = mvals.nth(hi - lo - 1)?;
+                    std::mem::swap(ma, mb);
+                    return Some(child);
+                }
+            }
+            return None;
+        }
+
+        // Multi-step path (`step_scale == 2`): clone once, zero-alloc flip selection.
         let mut child = self.clone();
         let mut changed = false;
+        let mut total_flips: Option<usize> = None;
 
         for _ in 0..steps {
             let roll = (rng.below(100) as f64) / 100.0;
@@ -373,34 +449,37 @@ impl AgentGenome {
                 }
             }
             // Otherwise mutate skill expression or swap seats.
-            let flips: Vec<(&String, &String)> = niche
-                .roles
-                .iter()
-                .flat_map(|(skill, roles)| roles.iter().map(move |chamber| (skill, chamber)))
-                .collect();
-            if !flips.is_empty() && rng.below(2) == 0 {
-                let (skill, chamber) = flips[rng.below(flips.len())];
-                let set = child.expr.entry(skill.clone()).or_default();
-                if !set.remove(chamber) {
+            let tf = *total_flips.get_or_insert_with(|| flips_count(niche));
+            if tf > 0 && rng.below(2) == 0 {
+                let (skill, chamber) = nth_flip(niche, rng.below(tf))?;
+                let set = match child.expr.get_mut(skill.as_str()) {
+                    Some(set) => set,
+                    None => child.expr.entry(skill.clone()).or_default(),
+                };
+                if !set.remove(chamber.as_str()) {
                     set.insert(chamber.clone());
                 }
                 changed = true;
             } else {
-                let keys: Vec<String> = child.seats.keys().cloned().collect();
-                if keys.len() >= 2 {
-                    let a = &keys[rng.below(keys.len())];
-                    let b = &keys[rng.below(keys.len())];
-                    if a != b {
-                        let seat_a = child.seats.get(a)?.clone();
-                        let seat_b = child.seats.insert(b.clone(), seat_a)?;
-                        child.seats.insert(a.clone(), seat_b);
+                let n = child.seats.len();
+                if n >= 2 {
+                    let i = rng.below(n);
+                    let j = rng.below(n);
+                    if i != j {
+                        let (lo, hi) = (i.min(j), i.max(j));
+                        let mut vals = child.seats.values_mut();
+                        let a = vals.nth(lo)?;
+                        let b = vals.nth(hi - lo - 1)?;
+                        std::mem::swap(a, b);
                         changed = true;
                     }
                 }
             }
         }
 
-        if changed && child.is_valid() && child.hash() != self.hash() {
+        // When `child.is_valid()`, all floats in `MetaLocus` are finite and >= 0.10,
+        // so structural equality matches canonical JSON equality without hashing.
+        if changed && child.is_valid() && child != *self {
             Some(child)
         } else {
             None
@@ -408,29 +487,51 @@ impl AgentGenome {
     }
 
     pub fn cross_v2(&self, other: &Self, rng: &mut Rng) -> Option<Self> {
-        let mut child = self.clone();
-        for (locus, seat) in &other.seats {
-            if rng.below(2) == 1 {
-                child.seats.insert(locus.clone(), seat.clone());
-            }
-        }
-        for (skill, set) in &other.expr {
-            if rng.below(2) == 1 {
-                child.expr.insert(skill.clone(), set.clone());
-            }
-        }
-        if rng.below(2) == 1 && other.colosseum.is_some() {
-            child.colosseum = other.colosseum.clone();
-        }
-        if rng.below(2) == 1 && other.meta.is_some() {
-            child.meta = other.meta.map(MetaLocus::clamped);
-        }
-        let h = child.hash();
-        if child.is_valid() && h != self.hash() && h != other.hash() {
-            Some(child)
+        let seat_bits = CoinBits::draw(other.seats.len(), rng);
+        let expr_bits = CoinBits::draw(other.expr.len(), rng);
+        let take_col = rng.below(2) == 1 && other.colosseum.is_some();
+        let take_meta = rng.below(2) == 1 && other.meta.is_some();
+
+        let colosseum = if take_col {
+            other.colosseum.clone()
         } else {
-            None
+            self.colosseum.clone()
+        };
+        let meta = if take_meta {
+            other.meta.map(MetaLocus::clamped)
+        } else {
+            self.meta
+        };
+
+        if !colosseum.as_ref().is_none_or(ColosseumGenome::is_valid)
+            || !meta.as_ref().is_none_or(MetaLocus::is_valid)
+        {
+            return None;
         }
+
+        let mut diff_this = colosseum != self.colosseum || meta != self.meta;
+        let mut diff_other = colosseum != other.colosseum || meta != other.meta;
+
+        if !diff_this || !diff_other {
+            let (dt, do_) = merged_differs(&self.seats, &other.seats, &seat_bits);
+            diff_this |= dt;
+            diff_other |= do_;
+        }
+        if !diff_this || !diff_other {
+            let (dt, do_) = merged_differs(&self.expr, &other.expr, &expr_bits);
+            diff_this |= dt;
+            diff_other |= do_;
+        }
+        if !diff_this || !diff_other {
+            return None;
+        }
+
+        Some(Self {
+            seats: build_merged(&self.seats, &other.seats, &seat_bits),
+            expr: build_merged(&self.expr, &other.expr, &expr_bits),
+            colosseum,
+            meta,
+        })
     }
 }
 
@@ -520,4 +621,28 @@ impl GenomeAdapter for ParlamentoAdapter {
     fn check_phenotype(&self, base: &Value, candidate: &Value) -> Vec<Breach> {
         crate::guard::check_parlamento_catalog(base, candidate)
     }
+}
+
+/// Generates a deterministic GBNF grammar directly from the `AgentGenome` v2 mutation schema (`Plan 037` L2-01).
+/// Constrained decoding uses this grammar so an SLM mutator can only emit schema-valid JSON diffs
+/// before external verification by `D1-GUARD` in Rust.
+pub fn export_gbnf() -> String {
+    let chambers = LOCI
+        .iter()
+        .map(|l| format!("\"\\\"{l}\\\"\""))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!(
+        concat!(
+            "# Auto-generated from crates/darwin-core/src/genome_v2.rs (Plan 037 L2-01)\n",
+            "root ::= \"{{\" ws \"\\\"op\\\":\" ws op \",\" ws \"\\\"chamber\\\":\" ws chamber \",\" ws \"\\\"critique\\\":\" ws critique \",\" ws \"\\\"blind_judge\\\":\" ws boolean \",\" ws \"\\\"epsilon\\\":\" ws unit-float ws \"}}\"\n",
+            "op ::= \"\\\"flip\\\"\" | \"\\\"swap\\\"\" | \"\\\"cross\\\"\"\n",
+            "chamber ::= {chambers}\n",
+            "critique ::= \"\\\"red_team\\\"\" | \"\\\"dialectic\\\"\" | \"\\\"lincoln_douglas\\\"\" | \"\\\"british_parliamentary\\\"\"\n",
+            "boolean ::= \"true\" | \"false\"\n",
+            "unit-float ::= \"0.\" [0-9] [0-9]? | \"1.0\"\n",
+            "ws ::= [ \\t\\n]*\n"
+        ),
+        chambers = chambers
+    )
 }

@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -62,17 +65,158 @@ impl Variant {
 pub trait Viability: Fn(&Genome) -> bool {}
 impl<F: Fn(&Genome) -> bool> Viability for F {}
 
-fn point(z: &Genome, niche: &Niche, rng: &mut Rng) -> Option<(Genome, Op)> {
-    let flips: Vec<(&String, &String)> = niche
-        .roles
-        .iter()
-        .flat_map(|(skill, roles)| roles.iter().map(move |chamber| (skill, chamber)))
-        .collect();
-    let mut child = z.clone();
-    if !flips.is_empty() && rng.below(3) < 2 {
-        let (skill, chamber) = flips[rng.below(flips.len())];
-        let set = child.expr.entry(skill.clone()).or_default();
-        if !set.remove(chamber) {
+#[inline]
+pub(crate) fn flips_count(niche: &Niche) -> usize {
+    niche.roles.values().map(BTreeSet::len).sum()
+}
+
+#[inline]
+pub(crate) fn nth_flip(niche: &Niche, mut idx: usize) -> Option<(&String, &String)> {
+    for (skill, roles) in &niche.roles {
+        let len = roles.len();
+        if idx < len {
+            return roles.iter().nth(idx).map(|ch| (skill, ch));
+        }
+        idx -= len;
+    }
+    None
+}
+
+/// Draws `n` independent coin flips (`rng.below(2) == 1`) into a stack bitmask
+/// when `n <= 64`, avoiding heap allocation.
+pub(crate) struct CoinBits {
+    mask: u64,
+    extra: Option<Vec<bool>>,
+}
+
+impl CoinBits {
+    #[inline]
+    pub(crate) fn draw(n: usize, rng: &mut Rng) -> Self {
+        if n <= 64 {
+            let mut mask = 0u64;
+            for i in 0..n {
+                if rng.below(2) == 1 {
+                    mask |= 1u64 << i;
+                }
+            }
+            Self { mask, extra: None }
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(rng.below(2) == 1);
+            }
+            Self {
+                mask: 0,
+                extra: Some(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> bool {
+        match &self.extra {
+            None => ((self.mask >> i) & 1) != 0,
+            Some(v) => v[i],
+        }
+    }
+}
+
+/// Checks whether merging `this` with selected entries from `other` (per `bits`)
+/// differs from `this` and from `other` without cloning any map or `String`.
+pub(crate) fn merged_differs<V: PartialEq>(
+    this: &BTreeMap<String, V>,
+    other: &BTreeMap<String, V>,
+    bits: &CoinBits,
+) -> (bool, bool) {
+    let mut diff_this = false;
+    let mut diff_other = false;
+
+    if this.len() > other.len() {
+        diff_other = true;
+    } else {
+        for k in this.keys() {
+            if !other.contains_key(k) {
+                diff_other = true;
+                break;
+            }
+        }
+    }
+
+    for (idx, (k, ov)) in other.iter().enumerate() {
+        let take_other = bits.get(idx);
+        let tv = this.get(k);
+        if take_other {
+            if tv != Some(ov) {
+                diff_this = true;
+            }
+        } else if tv != Some(ov) {
+            diff_other = true;
+        }
+        if diff_this && diff_other {
+            break;
+        }
+    }
+    (diff_this, diff_other)
+}
+
+/// Builds the merged `BTreeMap` in a single sorted pass with 0 overwrites and 0 wasted clones.
+pub(crate) fn build_merged<V: Clone>(
+    this: &BTreeMap<String, V>,
+    other: &BTreeMap<String, V>,
+    bits: &CoinBits,
+) -> BTreeMap<String, V> {
+    let mut out = BTreeMap::new();
+    let mut it_a = this.iter().peekable();
+    let mut it_b = other.iter().enumerate().peekable();
+
+    loop {
+        match (it_a.peek(), it_b.peek()) {
+            (Some(&(ka, va)), Some(&(idx, (kb, vb)))) => match ka.cmp(kb) {
+                Ordering::Less => {
+                    out.insert(ka.clone(), va.clone());
+                    it_a.next();
+                }
+                Ordering::Greater => {
+                    if bits.get(idx) {
+                        out.insert(kb.clone(), vb.clone());
+                    }
+                    it_b.next();
+                }
+                Ordering::Equal => {
+                    if bits.get(idx) {
+                        out.insert(kb.clone(), vb.clone());
+                    } else {
+                        out.insert(ka.clone(), va.clone());
+                    }
+                    it_a.next();
+                    it_b.next();
+                }
+            },
+            (Some(&(ka, va)), None) => {
+                out.insert(ka.clone(), va.clone());
+                it_a.next();
+            }
+            (None, Some(&(idx, (kb, vb)))) => {
+                if bits.get(idx) {
+                    out.insert(kb.clone(), vb.clone());
+                }
+                it_b.next();
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+fn point(z: &Genome, niche: &Niche, total_flips: usize, rng: &mut Rng) -> Option<(Genome, Op)> {
+    if total_flips > 0 && rng.below(3) < 2 {
+        let (skill, chamber) = nth_flip(niche, rng.below(total_flips))?;
+        let mut child = z.clone();
+        let set = match child.expr.get_mut(skill.as_str()) {
+            Some(set) => set,
+            None => child.expr.entry(skill.clone()).or_default(),
+        };
+        if !set.remove(chamber.as_str()) {
             set.insert(chamber.clone());
         }
         return Some((
@@ -85,12 +229,13 @@ fn point(z: &Genome, niche: &Niche, rng: &mut Rng) -> Option<(Genome, Op)> {
     }
     let a = LOCI[rng.below(LOCI.len())];
     let b = LOCI[rng.below(LOCI.len())];
-    if a == b {
+    if a == b || !z.seats.contains_key(a) || !z.seats.contains_key(b) {
         return None;
     }
+    let mut child = z.clone();
     let seat_a = child.seats.get(a)?.clone();
-    let seat_b = child.seats.insert(b.to_string(), seat_a)?;
-    child.seats.insert(a.to_string(), seat_b);
+    let seat_b = std::mem::replace(child.seats.get_mut(b)?, seat_a);
+    *child.seats.get_mut(a)? = seat_b;
     Some((
         child,
         Op::Swap {
@@ -107,12 +252,16 @@ pub fn mutate(
     rng: &mut Rng,
     viable: &impl Viability,
 ) -> Res<Variant> {
+    let total_flips = flips_count(niche);
     for _ in 0..ATTEMPTS {
-        let Some((z, op)) = point(&parent.z, niche, rng) else {
+        let Some((z, op)) = point(&parent.z, niche, total_flips, rng) else {
             continue;
         };
+        if !viable(&z) || z == parent.z {
+            continue;
+        }
         let h = z.hash();
-        if h != parent.h && viable(&z) {
+        if h != parent.h {
             return Ok(Variant {
                 h,
                 p: vec![parent.h.clone()],
@@ -131,19 +280,27 @@ pub fn mutate(
 /// Uniform crossover per locus between two living variants.
 pub fn cross(a: &Variant, b: &Variant, rng: &mut Rng, viable: &impl Viability) -> Res<Variant> {
     for _ in 0..ATTEMPTS {
-        let mut z = a.z.clone();
-        for (locus, seat) in &b.z.seats {
-            if rng.below(2) == 1 {
-                z.seats.insert(locus.clone(), seat.clone());
-            }
+        let seat_bits = CoinBits::draw(b.z.seats.len(), rng);
+        let expr_bits = CoinBits::draw(b.z.expr.len(), rng);
+
+        let (mut diff_a, mut diff_b) = merged_differs(&a.z.seats, &b.z.seats, &seat_bits);
+        if !diff_a || !diff_b {
+            let (da, db) = merged_differs(&a.z.expr, &b.z.expr, &expr_bits);
+            diff_a |= da;
+            diff_b |= db;
         }
-        for (skill, set) in &b.z.expr {
-            if rng.below(2) == 1 {
-                z.expr.insert(skill.clone(), set.clone());
-            }
+        if !diff_a || !diff_b {
+            continue;
+        }
+        let z = Genome {
+            seats: build_merged(&a.z.seats, &b.z.seats, &seat_bits),
+            expr: build_merged(&a.z.expr, &b.z.expr, &expr_bits),
+        };
+        if !viable(&z) {
+            continue;
         }
         let h = z.hash();
-        if h != a.h && h != b.h && viable(&z) {
+        if h != a.h && h != b.h {
             return Ok(Variant {
                 h,
                 p: vec![a.h.clone(), b.h.clone()],
@@ -169,7 +326,7 @@ pub fn brood(
     viable: &impl Viability,
 ) -> Res<Vec<Variant>> {
     let mut rng = Rng::new(seed);
-    let mut out: Vec<Variant> = Vec::new();
+    let mut out: Vec<Variant> = Vec::with_capacity(n);
     for _ in 0..ATTEMPTS {
         if out.len() == n {
             break;

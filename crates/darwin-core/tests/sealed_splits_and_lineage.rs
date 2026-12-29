@@ -76,6 +76,12 @@ fn sample_run(h: &str, case: &str, mode: Mode, ok: bool) -> Run {
         seat: Some("lower_house".to_string()),
         judge_model: None,
         judge_family: None,
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     }
 }
 
@@ -436,4 +442,90 @@ fn mc_b2_guard_rejects_and_lineage_integrity_verify_parent_id_and_export_feature
     assert_eq!(store.verify_lineage_integrity().unwrap_err().code, Code::Hash);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn w1_04_05_06_s3_local_dict_s1_revert_filter_s2_macro_f1_and_real_dk11_manifest() {
+    use darwin_core::fitness::evaluate_macro_f1;
+    use darwin_core::holdout::is_operational_revert;
+    use parlamento_guard::PrivateDictionary;
+
+    // S3-LOCAL: private dictionary refuses paths inside a Git worktree and leaves 0 leaks.
+    let inside_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("private.json");
+    assert!(PrivateDictionary::load_outside_git(&inside_repo).is_err());
+
+    let dict = PrivateDictionary::from_pairs(vec![
+        ("SecretProjectAlpha".to_string(), "PROJ_A".to_string()),
+        ("InternalMod".to_string(), "MOD_B".to_string()),
+    ]);
+    let anon = dict.anonymize("Refactor secretprojectalpha/InternalMod auth layer");
+    assert_eq!(anon, "Refactor PROJ_A/MOD_B auth layer");
+    assert!(dict.scan_leaks(&anon).is_empty());
+
+    // S1-ORACLE: operational reverts excluded, architectural reverts preserved.
+    assert!(is_operational_revert("Revert \"chore(deps): bump serde from 1.0 to 1.1\""));
+    assert!(is_operational_revert("Revert \"ci(actions): fix rustfmt workflow\""));
+    assert!(!is_operational_revert("Revert \"feat(core): split consensus engine into 3 crates\""));
+
+    // S2-ADR: macro-F1 + explicit false-PASS penalty.
+    let perfect = evaluate_macro_f1(&[(true, true), (true, true), (false, false), (false, false)], 0.5);
+    assert!((perfect.macro_f1 - 1.0).abs() < 1e-9);
+    assert_eq!(perfect.false_pass_penalty, 0.0);
+
+    let false_pass = evaluate_macro_f1(&[(true, true), (true, true), (false, true), (false, false)], 0.5);
+    assert!(false_pass.false_pass_penalty > 0.0);
+    assert!(false_pass.penalized_score < perfect.penalized_score);
+
+    // P1-DK11: real repo manifest satisfies >= 30 real behavioral cases, >= 30% non-PASS, >= 10 sealed repos.
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.parlamento/holdout/manifest.toml");
+    if manifest_path.is_file() {
+        let manifest = HoldoutManifest::load(&manifest_path).unwrap();
+        let summary = manifest.dk11_summary();
+        assert!(summary.real_behavioral_cases >= 30, "{summary:?}");
+        assert!(summary.non_pass_ratio >= 0.30, "{summary:?}");
+        assert!(summary.sealed_test_repos >= 10, "{summary:?}");
+        assert!(summary.meets_dk11_static, "{summary:?}");
+    }
+}
+
+#[test]
+fn dn00_dev_behavioral_runs_filters_sealed_and_rejects_adversarial() {
+    use darwin_core::store::{dev_behavioral_runs, dev_behavioral_runs_strict};
+
+    let sealed: BTreeSet<String> = ["beh-dev-sealed".to_string()].into_iter().collect();
+    let runs = vec![
+        sample_run("g1", "beh-dev-01", Mode::Behavioral, true),
+        sample_run("g1", "beh-dev-sealed", Mode::Behavioral, true),
+        sample_run("g1", "beh-dev-02", Mode::Replay, true),
+        sample_run("g1", "rep-dev-03", Mode::Behavioral, false),
+    ];
+
+    // Standard boundary silently drops sealed, replay, and non-beh-dev runs.
+    let kept = dev_behavioral_runs(&runs, &sealed).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].case, "beh-dev-01");
+
+    // Strict boundary fails closed with Code::Leak when a sealed case is present.
+    let err = dev_behavioral_runs_strict(&runs, &sealed).unwrap_err();
+    assert_eq!(err.code, Code::Leak);
+
+    // Without sealed cases, strict boundary succeeds.
+    let no_sealed = vec![sample_run("g1", "beh-dev-01", Mode::Behavioral, true)];
+    let strict_kept = dev_behavioral_runs_strict(&no_sealed, &sealed).unwrap();
+    assert_eq!(strict_kept.len(), 1);
+
+    // Both boundaries fail closed with Code::Leak on adversarial case IDs.
+    let adv_runs = vec![
+        sample_run("g1", "beh-dev-01", Mode::Behavioral, true),
+        sample_run("g1", "adv-inj-17", Mode::Behavioral, false),
+    ];
+    assert_eq!(
+        dev_behavioral_runs(&adv_runs, &sealed).unwrap_err().code,
+        Code::Leak
+    );
+    assert_eq!(
+        dev_behavioral_runs_strict(&adv_runs, &sealed).unwrap_err().code,
+        Code::Leak
+    );
 }

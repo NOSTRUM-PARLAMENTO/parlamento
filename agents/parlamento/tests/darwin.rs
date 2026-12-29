@@ -120,7 +120,10 @@ fn darwin_accepts_numbers_and_booleans_sent_as_text_by_mcp_clients() {
     }
     call(&home, "genesis", json!({})).unwrap();
     let fault = call(&home, "propose", json!({ "seed": "7", "p": "2026" })).unwrap_err();
-    assert_eq!(fault["e"], "E_UNKNOWN", "a numeric string hash stays a String");
+    assert_eq!(
+        fault["e"], "E_UNKNOWN",
+        "a numeric string hash stays a String"
+    );
 }
 
 fn seed(h: &str, oks: &[bool], gf: u32) -> Value {
@@ -347,6 +350,34 @@ fn promote_rejects_changes_outside_the_allowlist_and_restores_the_catalog() {
 }
 
 #[test]
+fn archive_gates_only_reports_aggregate_manifest_coverage() {
+    let dir = Fixture::new("darwin-coverage");
+    let shared = json!({"home": dir.0.join("home"), "base": base()});
+    assert!(op(&shared, "archive", json!({"action":"gates"}))["holdout"].is_null());
+    let path = dir.0.join("manifest.toml");
+    let mut text = String::from("schema_version = 1\n");
+    for (i, origin) in ["private_local", "private_local", "synthetic"]
+        .iter()
+        .enumerate()
+    {
+        let repo = if i == 2 { "fake" } else { "hidden-repo" };
+        text.push_str(&format!("[[cases]]\nid = 'secret-{i}'\nmode = 'behavioral'\ntask_type = 'code'\nrisk = 5\nsplit = 'dev'\nsource_repo_hash = '{repo}'\norigin = '{origin}'\n"));
+    }
+    std::fs::write(&path, text).unwrap();
+    let result = op(
+        &shared,
+        "archive",
+        json!({"action":"gates", "manifest":path}),
+    );
+    assert_eq!(result["holdout"]["real_repositories"], 1);
+    assert_eq!(result["holdout"]["missing_to_13"], 12);
+    assert_eq!(result["holdout"]["dk11"]["real_behavioral_cases"], 2);
+    assert_eq!(result["plan_014"]["ready"], false);
+    assert!(!result.to_string().contains("secret-"));
+    assert!(!result.to_string().contains("hidden-repo"));
+}
+
+#[test]
 fn archive_propose_v2_illuminate_frontier_and_requires_explicit_for_behavioral() {
     let dir = Fixture::new("darwin-archive-op");
     let shared = json!({
@@ -413,7 +444,11 @@ fn archive_propose_v2_illuminate_frontier_and_requires_explicit_for_behavioral()
     }
     assert!(inserted_count >= 1);
 
-    let frontier = op(&shared, "archive", json!({ "action": "frontier", "target": 5 }));
+    let frontier = op(
+        &shared,
+        "archive",
+        json!({ "action": "frontier", "target": 5 }),
+    );
     let frontier_cells = frontier["cells"].as_array().unwrap();
     assert!(!frontier_cells.is_empty());
     // DH-03: population min-max normalization means the most expensive variant has ef < 1.0.
@@ -447,8 +482,8 @@ fn archive_propose_v2_illuminate_frontier_and_requires_explicit_for_behavioral()
 #[cfg(feature = "core-fixtures")]
 fn d13_02_and_d13_06a_evaluate_enforces_case_and_drift_and_replay_is_idempotent() {
     let dir = Fixture::new("darwin-holdout-replay");
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.parlamento/holdout/manifest.toml");
+    let manifest_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.parlamento/holdout/manifest.toml");
     let shared = json!({
         "home": dir.0.join("home").to_string_lossy(),
         "base": base(),
@@ -519,7 +554,10 @@ fn dh01_dh02_dh03_select_tie_paired_regressions_and_no_fossil_resurrection() {
     let tied = op(&shared, "select", json!({ "a": k0, "b": k1 }));
     assert_eq!(tied["tie"], true);
     assert!(tied["f"].is_array());
-    assert_eq!(op(&shared, "fossils", json!({})).as_array().unwrap().len(), 0);
+    assert_eq!(
+        op(&shared, "fossils", json!({})).as_array().unwrap().len(),
+        0
+    );
 
     // Give k0 behavioral win on c1, fail on c2; k1 fails c1, passes c2 -> k0 wins with paired reg on c2.
     op(
@@ -565,5 +603,210 @@ fn dh01_dh02_dh03_select_tie_paired_regressions_and_no_fossil_resurrection() {
     let mut promote_fossil = shared.clone();
     promote_fossil["op"] = json!("promote");
     promote_fossil["h"] = json!(k1);
-    assert_eq!(dispatch(&promote_fossil).unwrap_err().to_json()["e"], "E_VIABLE");
+    assert_eq!(
+        dispatch(&promote_fossil).unwrap_err().to_json()["e"],
+        "E_VIABLE"
+    );
+}
+
+#[test]
+fn plan038_t3_promote_with_manifest_blocks_unproven_candidate_and_preserves_catalog() {
+    let (dir, shared, kid) = promotion("darwin-p38-promote-gate");
+    let repo = dir.0.join("repo");
+    let manifest_dir = repo.join(".parlamento").join("holdout");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+
+    // Build a manifest with 30 real behavioral cases.
+    let mut toml = String::from("schema_version = 1\ncutoff_date = \"2026-06-01\"\n");
+    for i in 0..30 {
+        toml.push_str(&format!(
+            "\n[[cases]]\nid = \"beh-{i:02}\"\nmode = \"behavioral\"\ntask_type = \"code\"\nrisk = 5\nsplit = \"dev\"\nsource_repo_hash = \"repo-{i:02}\"\norigin = \"private_local\"\n"
+        ));
+    }
+    let manifest_path = manifest_dir.join("manifest.toml");
+    std::fs::write(&manifest_path, toml).unwrap();
+
+    let before = std::fs::read(repo.join(CATALOG)).unwrap();
+
+    // Candidate has 0 behavioral runs -> evaluate_promotion_with_manifest returns promote_allowed=false -> E_VIABLE.
+    let mut req = shared.clone();
+    req["op"] = json!("promote");
+    req["h"] = json!(kid);
+    let err = dispatch(&req).unwrap_err().to_json();
+    assert_eq!(err["e"], "E_VIABLE");
+    assert_eq!(err["d"]["reason"], "promotion_gate_failed");
+    assert_eq!(
+        std::fs::read(repo.join(CATALOG)).unwrap(),
+        before,
+        "catalog.json must remain untouched when promotion gate fails"
+    );
+}
+
+#[test]
+fn plan038_t4_campaign_leaves_ledger_empty_and_evaluate_accumulates_until_cap() {
+    let dir = Fixture::new("darwin-p38-ledger");
+    let shared = json!({
+        "home": dir.0.join("home").to_string_lossy(),
+        "base": base(),
+    });
+    let adam = op(&shared, "genesis", json!({}))["h"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Write a minimal manifest with 5 seed_k5 cases.
+    let manifest_path = dir.0.join("manifest.toml");
+    let mut toml = String::from("schema_version = 1\n");
+    for i in 0..5 {
+        toml.push_str(&format!(
+            "\n[[cases]]\nid = \"k5-{i}\"\nmode = \"behavioral\"\ntask_type = \"code\"\nrisk = 5\nseed_k5 = true\nsplit = \"dev\"\nsource_repo_hash = \"r-{i}\"\norigin = \"private_local\"\n"
+        ));
+    }
+    std::fs::write(&manifest_path, toml).unwrap();
+
+    // campaign_op executes 0 LLM calls -> must NOT write to ledger.jsonl.
+    let camp = op(
+        &shared,
+        "campaign",
+        json!({ "explicit": true, "manifest": manifest_path.to_string_lossy() }),
+    );
+    assert_eq!(camp["executed_llm_calls"], 0);
+    assert_eq!(camp["est_cents"], 0);
+    assert_eq!(op(&shared, "ledger", json!({}))["entries"], 0);
+
+    // evaluate Behavioral accumulates entries in ledger.jsonl (3 x 35,000 = 105,000 > 100,000 cap).
+    for i in 0..2 {
+        let out = op(
+            &shared,
+            "evaluate",
+            json!({
+                "h": adam,
+                "explicit": true,
+                "runs": [{
+                    "h": adam, "m": "behavioral", "case": format!("b-{i}"),
+                    "hn": "claude", "pf": "min", "tok": 40_000, "ok": true,
+                    "confidence": 0.9
+                }]
+            }),
+        );
+        assert!(out.get("ece").is_none(), "1 sample must not emit ECE");
+    }
+    let led = op(&shared, "ledger", json!({}));
+    assert_eq!(led["entries"], 2);
+    assert_eq!(led["total_sub_tok"], 80_000);
+    assert_eq!(led["total_cents"], 0);
+
+    // 3rd behavioral batch pushes weekly subscription tokens over 100,000 -> E_BUDGET.
+    let mut over = shared.clone();
+    over["op"] = json!("evaluate");
+    over["h"] = json!(adam);
+    over["explicit"] = json!(true);
+    over["runs"] = json!([{
+        "h": adam, "m": "behavioral", "case": "b-2",
+        "hn": "claude", "pf": "min", "tok": 25_000, "ok": true
+    }]);
+    assert_eq!(dispatch(&over).unwrap_err().to_json()["e"], "E_BUDGET");
+}
+
+#[cfg(feature = "core-fixtures")]
+fn holdout_shared(dir: &Fixture) -> Value {
+    let manifest_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.parlamento/holdout/manifest.toml");
+    json!({
+        "home": dir.0.join("home").to_string_lossy(),
+        "base": base(),
+        "manifest": manifest_path.to_string_lossy(),
+    })
+}
+
+#[cfg(feature = "core-fixtures")]
+fn stored_runs(dir: &Fixture) -> Vec<Value> {
+    std::fs::read_to_string(dir.0.join("home/runs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+#[cfg(feature = "core-fixtures")]
+fn p039_replay_scores_each_case_against_its_track() {
+    let dir = Fixture::new("darwin-p039-replay");
+    let shared = holdout_shared(&dir);
+    let adam = op(&shared, "genesis", json!({}))["h"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kids = op(&shared, "propose", json!({ "seed": 39, "n": 3 }));
+    let no_colosseum = kids
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["o"] == json!([{ "k": "flip", "s": "logic-colosseum", "c": "senate" }]))
+        .expect("seed 39 removes logic-colosseum from the Senate")["h"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    op(&shared, "replay", json!({ "h": adam }));
+    op(&shared, "replay", json!({ "h": no_colosseum }));
+
+    let runs = stored_runs(&dir);
+    let adam_runs: Vec<_> = runs.iter().filter(|r| r["h"] == json!(adam)).collect();
+    assert_eq!(adam_runs.len(), 26);
+    assert!(adam_runs.iter().all(|r| r["ok"] == json!(true)));
+    assert!(runs.iter().all(|r| r.get("repo").is_none()), "local fixtures have no repo hash");
+
+    let kid: Vec<_> = runs.iter().filter(|r| r["h"] == json!(no_colosseum)).collect();
+    let failed: Vec<&str> = kid
+        .iter()
+        .filter(|r| r["ok"] == json!(false))
+        .map(|r| r["case"].as_str().unwrap())
+        .collect();
+    // Only plenary cases need the Senate's colosseum; the others still pass.
+    assert_eq!(failed.len(), 9, "{failed:?}");
+    assert!(failed.contains(&"rep-07-plenary-irreversible-adr"));
+    assert!(!failed.contains(&"rep-01-fast-track-docs"));
+    assert!(kid
+        .iter()
+        .all(|r| (r["ok"] == json!(true)) == (r["cov"] == json!(1.0))));
+}
+
+#[test]
+#[cfg(feature = "core-fixtures")]
+fn p039_evaluate_copies_repo_hash_from_manifest() {
+    let dir = Fixture::new("darwin-p039-repo");
+    let shared = holdout_shared(&dir);
+    let adam = op(&shared, "genesis", json!({}))["h"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let manifest_text = std::fs::read_to_string(shared["manifest"].as_str().unwrap()).unwrap();
+    let manifest: toml::Value = toml::from_str(&manifest_text).unwrap();
+    let case = manifest["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["mode"].as_str() == Some("behavioral")
+                && c.get("source_repo_hash").is_some()
+                && c.get("split").and_then(|s| s.as_str()) == Some("dev")
+        })
+        .expect("a dev behavioral case with a repo hash");
+    let id = case["id"].as_str().unwrap();
+    let want = case["source_repo_hash"].as_str().unwrap();
+    op(
+        &shared,
+        "evaluate",
+        json!({
+            "h": adam, "explicit": true,
+            "runs": [{
+                "h": adam, "m": "behavioral", "case": id,
+                "hn": "claude", "model": "Opus 5.5", "family": "Anthropic", "seat": "lower_house",
+                "pf": "min", "tok": 3668, "ok": true, "repo": "caller-supplied"
+            }]
+        }),
+    );
+    let runs = stored_runs(&dir);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["repo"], json!(want));
 }

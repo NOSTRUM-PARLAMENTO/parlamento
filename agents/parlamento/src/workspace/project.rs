@@ -101,6 +101,46 @@ pub struct Session {
     pub metrics: SessionMetrics,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grill: Option<Grill>,
+    /// Cambios sin commit del proyecto al iniciar. Se guarda solo en `session.json`, no en el
+    /// expediente que leen las cámaras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+}
+
+/// Rutas sin commit (con untracked) al iniciar la sesión. Sin un commit previo, el diff del
+/// agente se mezcla con estos cambios y no se puede revertir solo lo suyo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub total: usize,
+    /// Primeras `CHECKPOINT_LISTED` rutas.
+    pub files: Vec<String>,
+    pub hint: String,
+}
+
+pub const CHECKPOINT_LISTED: usize = 20;
+
+fn checkpoint(project: &Path) -> Option<Checkpoint> {
+    let status = git_status(project, true);
+    if status.status != GitAvailability::Available {
+        return None;
+    }
+    let files: Vec<String> = status
+        .output
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(Checkpoint {
+        total: files.len(),
+        hint: format!(
+            "{} ruta(s) sin commit. Haz commit (git_ship con files) antes de lanzar un agente: si no, su diff se mezcla con estos cambios.",
+            files.len()
+        ),
+        files: files.into_iter().take(CHECKPOINT_LISTED).collect(),
+    })
 }
 
 /// Outcome of the pre-hearing interview (`parlamento_grill`). A brief already present in the
@@ -189,7 +229,7 @@ pub fn start_session(
         instructions,
         manifests,
         truncated,
-        git: git_status(&project),
+        git: git_status(&project, false),
     };
     let id = Uuid::new_v4().to_string();
     let root = canonical_dir(output_root)?;
@@ -213,6 +253,7 @@ pub fn start_session(
         inventory: inventory.clone(),
         metrics: SessionMetrics::default(),
         grill: None,
+        checkpoint: checkpoint(&project),
     };
     write_new(&session.task_path, prompt)?;
     let project_name = project
@@ -313,7 +354,8 @@ fn write_new(path: &str, contents: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn git_status(project: &Path) -> GitStatus {
+/// `git status --porcelain=v1` del proyecto. El inventario de las cámaras omite los untracked.
+fn git_status(project: &Path, untracked: bool) -> GitStatus {
     let unavailable = GitStatus {
         status: GitAvailability::Unavailable,
         output: String::new(),
@@ -326,7 +368,11 @@ fn git_status(project: &Path) -> GitStatus {
             "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
-            "--untracked-files=no",
+            if untracked {
+                "--untracked-files=all"
+            } else {
+                "--untracked-files=no"
+            },
             "--",
             ".",
         ])

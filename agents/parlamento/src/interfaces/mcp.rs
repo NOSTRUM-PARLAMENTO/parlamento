@@ -1,6 +1,7 @@
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
@@ -20,32 +21,107 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub fn run_stdio() -> Result<i32, String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve(stdin.lock(), stdout.lock())?;
+    let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
+    let writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    serve(reader, writer)?;
     Ok(0)
 }
 
-pub fn serve<R: BufRead, W: Write>(reader: R, mut writer: W) -> Result<(), String> {
-    for line in reader.lines() {
-        let line = line.map_err(|error| format!("Error leyendo stdin MCP: {error}"))?;
+fn tools_list_result_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        serde_json::to_string(&json!({ "tools": tool_definitions() }))
+            .unwrap_or_else(|_| "{\"tools\":[]}".to_string())
+    })
+}
+
+fn write_rpc_ok_raw<W: Write>(writer: &mut W, id: &Value, result_json: &str) -> Result<(), String> {
+    writer
+        .write_all(b"{\"id\":")
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut *writer, id).map_err(|error| error.to_string())?;
+    writer
+        .write_all(b",\"jsonrpc\":\"2.0\",\"result\":")
+        .map_err(|error| error.to_string())?;
+    writer
+        .write_all(result_json.as_bytes())
+        .map_err(|error| error.to_string())?;
+    writer
+        .write_all(b"}\n")
+        .map_err(|error| error.to_string())?;
+    writer.flush().map_err(|error| error.to_string())
+}
+
+pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<(), String> {
+    let mut line = String::with_capacity(4096);
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("Error leyendo stdin MCP: {error}"))?;
+        if read == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&message),
-            Err(error) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32700,
-                    "message": format!("Parse error: {error}")
-                }
-            })),
+        let message = match serde_json::from_str::<Value>(trimmed) {
+            Ok(message) => message,
+            Err(error) => {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {error}")
+                    }
+                });
+                serde_json::to_writer(&mut writer, &payload).map_err(|e| e.to_string())?;
+                writer.write_all(b"\n").map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
         };
-        if let Some(payload) = response {
-            let serialized =
-                serde_json::to_string(&payload).map_err(|error| error.to_string())?;
-            writeln!(writer, "{serialized}").map_err(|error| error.to_string())?;
+        if let (Some(req_id), Some(method)) =
+            (message.get("id"), message.get("method").and_then(Value::as_str))
+        {
+            match method {
+                "ping" => {
+                    write_rpc_ok_raw(&mut writer, req_id, "{}")?;
+                    continue;
+                }
+                "tools/list" => {
+                    write_rpc_ok_raw(&mut writer, req_id, tools_list_result_json())?;
+                    continue;
+                }
+                "resources/list" => {
+                    write_rpc_ok_raw(&mut writer, req_id, skills::resource_list_result_json())?;
+                    continue;
+                }
+                "prompts/list" => {
+                    write_rpc_ok_raw(&mut writer, req_id, skills::prompt_list_result_json())?;
+                    continue;
+                }
+                "resources/read" => {
+                    if let Some(uri) = message
+                        .get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(Value::as_str)
+                        .filter(|u| !u.trim().is_empty())
+                    {
+                        if let Ok(result_json) = skills::read_resource_result_json(uri) {
+                            write_rpc_ok_raw(&mut writer, req_id, result_json)?;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(payload) = handle_message(&message) {
+            serde_json::to_writer(&mut writer, &payload).map_err(|error| error.to_string())?;
+            writer.write_all(b"\n").map_err(|error| error.to_string())?;
             writer.flush().map_err(|error| error.to_string())?;
         }
     }
@@ -68,7 +144,9 @@ pub fn handle_message(message: &Value) -> Option<Value> {
         return None;
     };
 
-    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+    // Igual que el original: params/arguments ausentes valen `{}` (Map::new no reserva).
+    let empty = Value::Object(serde_json::Map::new());
+    let params = message.get("params").unwrap_or(&empty);
     match method {
         "initialize" => {
             let protocol_version = params
@@ -104,11 +182,8 @@ pub fn handle_message(message: &Value) -> Option<Value> {
                     ));
                 }
             };
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            Some(rpc_ok(req_id, call_tool(name, &arguments)))
+            let arguments = params.get("arguments").unwrap_or(&empty);
+            Some(rpc_ok(req_id, call_tool(name, arguments)))
         }
         "resources/list" => Some(rpc_ok(
             req_id,
@@ -145,11 +220,8 @@ pub fn handle_message(message: &Value) -> Option<Value> {
                     ));
                 }
             };
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match skills::get_prompt(name, &arguments) {
+            let arguments = params.get("arguments").unwrap_or(&empty);
+            match skills::get_prompt(name, arguments) {
                 Ok(result) => Some(rpc_ok(req_id, result)),
                 Err(message) => Some(rpc_error(req_id, -32602, &message)),
             }
@@ -408,7 +480,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 include_inactive: opt_bool(args, "include_inactive", false),
             };
             let result = graph_ops::query_project_context(project, &query)?;
-            Ok(tool_ok(result))
+            let mut payload = serde_json::to_value(&result).map_err(|e| e.to_string())?;
+            if let Ok(Some(store)) = darwin_core::lessons::LessonStore::open_from_env() {
+                if let Ok(matched) = store.match_context(&query.paths, &query.topics) {
+                    payload["lessons"] = json!(matched);
+                }
+            }
+            Ok(tool_ok(payload))
         }
         "parlamento_check" => {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -706,7 +784,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["genesis", "propose", "plan", "evaluate", "select", "express", "guard", "promote", "replay", "archive", "campaign", "export-features", "curate-trajectories", "ledger", "fossils"]
+                        "enum": ["genesis", "propose", "plan", "evaluate", "select", "express", "guard", "promote", "replay", "archive", "campaign", "auto", "traces", "variance", "auto-adv", "adv-report", "cave", "challenge", "ratchet", "score", "posterior", "export-features", "curate-trajectories", "ledger", "verify-lineage", "export-gbnf", "rejects", "fossils"]
                     }
                 },
                 "required": ["op"],

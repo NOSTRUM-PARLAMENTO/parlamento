@@ -67,9 +67,13 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+/// Streams the file through the hasher: memory stays O(buffer), not O(file).
 pub fn file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(hex(&Sha256::digest(&bytes)))
+    let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+    let mut file = fs::File::open(path).map_err(fail)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(fail)?;
+    Ok(hex(&hasher.finalize()))
 }
 
 pub fn hash_files(project_root: &Path, relative_paths: &[String]) -> Result<BTreeMap<String, String>, String> {

@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Darwin · Genomas, fósiles y Galápagos</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f5f1; --surface-1: #ffffff; --surface-2: #efefef; --border: #dcdad3;
+  --text-primary: #191919; --text-secondary: #666666; --text-muted: #8a8a8a;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #6a4ce2; --other: #9c9c9c;
+  --seq-0: #cce3fd; --seq-1: #9dc8f7; --seq-2: #6aabf1; --seq-3: #338ced; --seq-4: #2370cd; --seq-5: #0f4a96;
+  --good: #008a17; --critical: #d03b3b; --empty: #ebeae5;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --surface-2: #262626; --border: #333333;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --text-muted: #777777;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #9887ef; --other: #6b6b6b;
+    --seq-0: #0e3d7e; --seq-1: #1757ac; --seq-2: #2370cd; --seq-3: #338ced; --seq-4: #6aabf1; --seq-5: #b6d5f8;
+    --good: #0aac23; --critical: #eb6263; --empty: #222222;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #111111; --surface-1: #191919; --surface-2: #262626; --border: #333333;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --text-muted: #777777;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #9887ef; --other: #6b6b6b;
+  --seq-0: #0e3d7e; --seq-1: #1757ac; --seq-2: #2370cd; --seq-3: #338ced; --seq-4: #6aabf1; --seq-5: #b6d5f8;
+  --good: #0aac23; --critical: #eb6263; --empty: #222222;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.viz-root { background: var(--surface-0); color: var(--text-primary); min-height: 100vh; }
+header { padding: 20px 28px 0; display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+header h1 { font-size: 20px; margin: 0; font-weight: 650; }
+header .sub { color: var(--text-secondary); }
+header .actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+button, .btn { font: inherit; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+button:hover, .btn:hover { background: var(--surface-2); }
+button[aria-pressed="true"] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+nav { display: flex; gap: 6px; padding: 14px 28px; border-bottom: 1px solid var(--border); }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 20px; padding: 20px 28px 40px; }
+@media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+.card + .card { margin-top: 16px; }
+.card h2 { font-size: 15px; margin: 0 0 4px; font-weight: 650; }
+.card .hint { color: var(--text-secondary); font-size: 12.5px; margin: 0 0 12px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.tile .v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tile .l { color: var(--text-secondary); font-size: 12.5px; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
+.muted { color: var(--text-secondary); }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-secondary); margin-bottom: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.sw.ring { background: transparent; border: 2px dashed var(--text-secondary); border-radius: 50%; }
+svg text { fill: var(--text-primary); font-size: 12px; }
+svg .edge { stroke: var(--text-muted); stroke-width: 1.5; fill: none; }
+svg .node { cursor: pointer; }
+svg .node:focus { outline: none; }
+svg .node:focus .dot, svg .node.sel .dot { stroke: var(--text-primary); stroke-width: 3; }
+.detail h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-secondary); margin: 18px 0 8px; font-weight: 600; }
+.detail h3:first-of-type { margin-top: 8px; }
+.badge { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-secondary); margin-right: 4px; }
+.badge.live { border-color: var(--good); color: var(--good); }
+.badge.dead { border-color: var(--critical); color: var(--critical); }
+.chromo { display: grid; grid-template-columns: 92px 1fr; gap: 4px 10px; align-items: center; }
+.chromo .band { height: 26px; border-radius: 6px; display: flex; align-items: center; padding: 0 10px; color: #fff; font-size: 12.5px; font-weight: 550; gap: 8px; }
+.chromo .band small { opacity: .85; font-weight: 400; }
+.chromo .lab { color: var(--text-secondary); font-size: 12.5px; }
+.chromo .band.changed { box-shadow: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--text-primary); }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
+th { color: var(--text-secondary); font-weight: 550; }
+td.c, th.c { text-align: center; }
+.pip { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--text-muted); }
+.pip.on { background: var(--text-primary); border-color: var(--text-primary); }
+.pip.flip { box-shadow: 0 0 0 2px var(--surface-1), 0 0 0 4px var(--series-2); }
+.bars { display: grid; grid-template-columns: 80px 1fr 48px; gap: 6px 10px; align-items: center; font-size: 12.5px; }
+.bar { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; }
+.bars .num { font-variant-numeric: tabular-nums; text-align: right; }
+.stack { display: flex; gap: 2px; height: 14px; }
+.stack > i { border-radius: 3px; }
+.strip { display: flex; gap: 2px; flex-wrap: wrap; }
+.strip i { width: 12px; height: 18px; border-radius: 3px; background: var(--surface-2); }
+.strip i.ok { background: var(--good); }
+.strip i.ko { background: var(--critical); }
+.ops li { margin: 2px 0; }
+.fossil { display: grid; grid-template-columns: 34px 1fr; gap: 12px; padding: 12px 0; border-bottom: 1px dashed var(--border); cursor: pointer; }
+.fossil:last-child { border-bottom: 0; }
+.fossil .skull { width: 34px; height: 34px; border-radius: 50%; border: 2px dashed var(--text-muted); display: grid; place-items: center; color: var(--text-secondary); font-size: 16px; }
+.islands { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.island { text-align: left; padding: 10px 12px; }
+.island .n { font-weight: 650; }
+.island .mini { display: grid; grid-template-columns: repeat(9, 1fr); gap: 1px; margin-top: 8px; }
+.island .mini i { aspect-ratio: 1; background: var(--empty); border-radius: 1px; }
+.mapgrid { display: grid; grid-template-columns: 70px repeat(3, 1fr); grid-template-rows: auto repeat(3, auto); gap: 8px; }
+.mapgrid .ax { color: var(--text-secondary); font-size: 12px; display: flex; align-items: center; justify-content: center; text-align: center; }
+.block { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 4px; background: var(--surface-2); border-radius: 8px; }
+.cell { aspect-ratio: 1; border-radius: 4px; background: var(--empty); border: 0; padding: 0; cursor: default; position: relative; }
+.cell.filled { cursor: pointer; }
+.cell.mig::after { content: ""; position: absolute; inset: 3px; border: 2px solid var(--surface-1); border-radius: 50%; }
+.cell.sel { outline: 3px solid var(--text-primary); outline-offset: 1px; }
+.seqlegend { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.seqlegend i { width: 22px; height: 10px; display: inline-block; }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.15); display: none; max-width: 280px; z-index: 10; }
+.empty { color: var(--text-secondary); padding: 30px; text-align: center; }
+.drop { border: 2px dashed var(--border); border-radius: 12px; padding: 28px; text-align: center; color: var(--text-secondary); }
+.drop.over { border-color: var(--series-1); }
+.hidden { display: none !important; }
+a.link { color: var(--series-1); cursor: pointer; text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<header>
+  <h1>Darwin · Observatorio</h1>
+  <span class="sub" id="src">Sin datos cargados</span>
+  <div class="actions">
+    <label class="btn" title="Elige DARWIN_HOME o una carpeta con islands/">Cargar carpeta…
+      <input type="file" id="pick" webkitdirectory multiple hidden></label>
+    <button id="theme" title="Cambiar tema">◐</button>
+  </div>
+</header>
+<nav id="tabs">
+  <button data-tab="resumen" aria-pressed="true">Resumen</button>
+  <button data-tab="genomas">Genomas y linaje</button>
+  <button data-tab="fosiles">Fósiles</button>
+  <button data-tab="galapagos">Galápagos</button>
+</nav>
+<main>
+  <section id="view"></section>
+  <aside id="detail" class="card detail"><p class="empty">Selecciona un genoma, un fósil o una celda para ver su anatomía.</p></aside>
+</main>
+<div id="tip"></div>
+</div>
+
+<!-- Optional snapshot: {"label": "...", "files": {"relative/path.jsonl": "<jsonl text>"}}. Empty in Git. -->
+<script id="snapshot" type="application/json"></script>
+<script>
+"use strict";
+const LOCI = ["lower_house", "senate", "budget", "president"];
+const LOCUS_ES = { lower_house: "Cámara baja", senate: "Senado", budget: "Presupuesto", president: "Presidencia" };
+const LOCUS_SHORT = { lower_house: "Baja", senate: "Senado", budget: "Presup.", president: "Presid." };
+const FAMILY_SLOT = { Anthropic: "--series-1", Google: "--series-2", OpenAI: "--series-3", xAI: "--series-4" };
+const AXES = [
+  ["Rigor", ["rápido", "balanceado", "profundo"]],
+  ["Eficiencia", ["pesada", "media", "ligera"]],
+  ["Postura", ["velocidad", "balanceada", "riesgo estricto"]],
+  ["Diversidad", ["baja", "media", "alta"]],
+];
+const RUBRIC = [["ev", "evidencia", "--series-1"], ["fe", "factibilidad", "--series-2"], ["rk", "riesgo", "--series-3"], ["rv", "reversibilidad", "--series-4"]];
+const REASON_ES = { regression_el: "regresión de elegibilidad", fossil_resurrection: "resurrección de fósil" };
+
+const S = { lineage: [], fossils: [], rejects: [], runs: [], islands: {}, sources: [] };
+let tab = "resumen", island = null, metric = "cov";
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const short = h => (h || "").slice(0, 8);
+const pct = x => (x == null || !isFinite(x)) ? "—" : (x * 100).toFixed(0) + "%";
+const fam = f => `var(${FAMILY_SLOT[f] || "--other"})`;
+const jsonl = text => text.split(/\r?\n/).filter(l => l.trim()).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
+
+function ingest(path, text) {
+  const p = path.replace(/\\/g, "/");
+  const isl = p.match(/islands\/([^/]+)\/archive\.jsonl$/);
+  if (isl) { S.islands[isl[1]] = jsonl(text); return; }
+  const base = p.split("/").pop();
+  const key = { "lineage.jsonl": "lineage", "fossils.jsonl": "fossils", "guard_rejects.jsonl": "rejects", "runs.jsonl": "runs" }[base];
+  if (key) S[key] = jsonl(text);
+}
+
+async function loadFiles(list) {
+  const wanted = [...list].filter(f => /(lineage|fossils|guard_rejects|runs|archive)\.jsonl$/.test(f.name));
+  for (const f of wanted) ingest(f.webkitRelativePath || f.name, await f.text());
+  if (wanted.length) S.sources.push((wanted[0].webkitRelativePath || "").split("/")[0] || "archivos");
+  render();
+}
+
+/* ---------- derived ---------- */
+function genomes() {
+  const map = new Map();
+  for (const v of S.lineage) map.set(v.h, { h: v.h, g: v.g, p: v.p || [], o: v.o || [], z: v.z, alive: true });
+  for (const f of S.fossils) map.set(f.v.h, { h: f.v.h, g: f.v.g, p: f.v.p || [], o: f.v.o || [], z: f.v.z, alive: false, fossil: f });
+  return map;
+}
+function runsBy(h) { return S.runs.filter(r => r.h === h); }
+function cases() { return [...new Set(S.runs.map(r => r.case))].sort(); }
+function runStats(h) {
+  const rs = runsBy(h); if (!rs.length) return null;
+  return { n: rs.length, ok: rs.filter(r => r.ok).length / rs.length, win: rs.filter(r => r.win).length / rs.length, tok: rs.reduce((a, r) => a + (r.tok || 0), 0) };
+}
+function migrants() {
+  const seen = {};
+  for (const [name, els] of Object.entries(S.islands)) for (const e of els) (seen[e.h] ||= new Set()).add(name);
+  return new Set(Object.entries(seen).filter(([, s]) => s.size > 1).map(([h]) => h));
+}
+
+/* ---------- tooltip ---------- */
+const tip = $("#tip");
+function showTip(ev, html) { tip.innerHTML = html; tip.style.display = "block"; moveTip(ev); }
+function moveTip(ev) { const r = tip.getBoundingClientRect(); let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + r.width > innerWidth - 8) x = ev.clientX - r.width - 14; if (y + r.height > innerHeight - 8) y = ev.clientY - r.height - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px"; }
+function hideTip() { tip.style.display = "none"; }
+function bindTip(el, html) { el.addEventListener("mouseenter", e => showTip(e, html)); el.addEventListener("mousemove", moveTip); el.addEventListener("mouseleave", hideTip); }
+
+/* ---------- genome anatomy (detail panel) ---------- */
+function opText(o) {
+  switch (o.k) {
+    case "flip": return `alternar <b>${esc(o.s)}</b> en ${esc(LOCUS_ES[o.c] || o.c)}`;
+    case "swap": return `intercambiar asientos ${esc(LOCUS_ES[o.a] || o.a)} ↔ ${esc(LOCUS_ES[o.b] || o.b)}`;
+    case "col_fmt": return `formato del Coliseo → ${esc(o.to)}`;
+    case "col_rd": return `rondas → ${esc(o.to)}`;
+    case "col_rb": return `rúbrica: −${esc(o.delta)} ${esc(RUBRIC[o.from]?.[1])} → +${esc(o.delta)} ${esc(RUBRIC[o.to]?.[1])}`;
+    case "col_cr": return `crítica → ${esc(o.to)}`;
+    case "col_bj": return `juez ciego → ${o.to ? "sí" : "no"}`;
+    default: return esc(JSON.stringify(o));
+  }
+}
+function fitnessBars(f) {
+  if (!f) return "";
+  const rows = [["el", f.el ? 1 : 0, f.el ? "sí" : "no"], ["a (acierto)", f.a], ["cov", f.cov], ["w (victorias)", f.w], ["ef", f.ef], ["amp", f.amp]];
+  return `<h3>Aptitud (Fitness)</h3><div class="bars">${rows.map(([k, v, t]) =>
+    `<span>${esc(k)}</span><div class="bar"><i style="width:${Math.max(0, Math.min(1, v || 0)) * 100}%"></i></div><span class="num">${t ?? pct(v)}</span>`).join("")}</div>
+    <p class="muted" style="margin:8px 0 0">${f.has_behavioral ? "Con evidencia conductual" : "Solo replay (0 tok, sin evidencia conductual)"} · n=${esc(f.n)} · tok=${Math.round(f.tok || 0)}</p>`;
+}
+function anatomy({ h, g, p = [], o = [], z, alive, fossil, elite, islandName }) {
+  const parent = genomes().get(p[0] || elite?.parent_id);
+  const swapped = new Set(o.filter(x => x.k === "swap").flatMap(x => [x.a, x.b]));
+  const flipped = new Set(o.filter(x => x.k === "flip").map(x => x.s + "@" + x.c));
+  const skills = Object.keys(z.x || {}).sort();
+  const st = runStats(h);
+  let html = `<div><span class="badge ${alive === false ? "dead" : alive ? "live" : ""}">${alive === false ? "† fósil" : alive ? "vivo" : "élite de isla"}</span>`
+    + (g != null ? `<span class="badge">gen ${esc(g)}</span>` : "") + (islandName ? `<span class="badge">${esc(islandName)}</span>` : "")
+    + (elite ? `<span class="badge">celda ${esc(elite.cell)} · ${esc(elite.mode)}</span>` : "") + `</div>
+    <p class="mono" style="word-break:break-all;margin:10px 0 0">${esc(h)}</p>
+    ${(p[0] || elite?.parent_id) ? `<p class="muted" style="margin:4px 0 0">padre: ${parent ? `<a class="link" data-h="${esc(parent.h)}">${short(parent.h)}</a>` : `<span class="mono">${short(p[0] || elite.parent_id)}</span>`}</p>` : `<p class="muted" style="margin:4px 0 0">Génesis (sin padre)</p>`}`;
+
+  html += `<h3>Cromosoma · asientos por cámara</h3><div class="chromo">${LOCI.map(l => {
+    const s = z.s?.[l]; if (!s) return "";
+    return `<span class="lab">${LOCUS_ES[l]}</span><div class="band ${swapped.has(l) ? "changed" : ""}" style="background:${fam(s.f)}">${esc(s.m)} <small>${esc(s.h)} · ${esc(s.f)}</small></div>`;
+  }).join("")}</div>`;
+
+  if (skills.length) html += `<h3>Expresión de skills</h3><table><tr><th>skill</th>${LOCI.map(l => `<th class="c" title="${LOCUS_ES[l]}">${LOCUS_SHORT[l]}</th>`).join("")}</tr>
+    ${skills.map(sk => `<tr><td>${esc(sk)}</td>${LOCI.map(l => { const on = (z.x[sk] || []).includes(l);
+      return `<td class="c"><span class="pip ${on ? "on" : ""} ${flipped.has(sk + "@" + l) ? "flip" : ""}" title="${on ? "expresada" : "silenciada"}${flipped.has(sk + "@" + l) ? " · mutada" : ""}"></span></td>`; }).join("")}</tr>`).join("")}</table>
+    <p class="muted" style="margin:6px 0 0;font-size:12px">● expresada · ○ silenciada · anillo naranja = locus mutado respecto al padre</p>`;
+
+  if (z.c) {
+    const rb = z.c.rb || {}; const tot = RUBRIC.reduce((a, [k]) => a + (rb[k] || 0), 0) || 1;
+    html += `<h3>Coliseo (Senado)</h3><table>
+      <tr><td>formato</td><td>${esc(z.c.fm)}</td></tr><tr><td>rondas</td><td>${esc(z.c.rd)}</td></tr>
+      <tr><td>crítica</td><td>${esc(z.c.cr)}</td></tr><tr><td>juez ciego</td><td>${z.c.bj ? "sí" : "no"}</td></tr>
+      <tr><td>margen de cambio</td><td>${esc(z.c.jm)}</td></tr></table>
+      <p class="muted" style="margin:10px 0 4px;font-size:12px">Rúbrica</p>
+      <div class="stack">${RUBRIC.map(([k, n, c]) => `<i style="flex:${rb[k] || 0};background:var(${c})" title="${n} ${rb[k]}"></i>`).join("")}</div>
+      <div class="legend" style="margin-top:6px">${RUBRIC.map(([k, n, c]) => `<span><i class="sw" style="background:var(${c})"></i>${n} ${Math.round((rb[k] || 0) / tot * 100)}%</span>`).join("")}</div>`;
+  }
+  if (z.m) html += `<h3>Locus meta (hiperevolución)</h3><table><tr><td>ε exploración</td><td>${z.m.ep}</td></tr><tr><td>tasa de cruce</td><td>${z.m.xr}</td></tr><tr><td>tasa Coliseo</td><td>${z.m.cr}</td></tr><tr><td>paso</td><td>${z.m.st}</td></tr></table>`;
+  if (o.length) html += `<h3>Mutaciones respecto al padre</h3><ul class="ops">${o.map(x => `<li>${opText(x)}</li>`).join("")}</ul>`;
+
+  html += fitnessBars(fossil?.f || elite?.f);
+  if (st) {
+    const byCase = Object.fromEntries(runsBy(h).map(r => [r.case, r]));
+    html += `<h3>Corridas (${st.n})</h3><div class="bars">
+      <span>pasaron</span><div class="bar"><i style="width:${st.ok * 100}%;background:var(--good)"></i></div><span class="num">${pct(st.ok)}</span>
+      <span>ganó</span><div class="bar"><i style="width:${st.win * 100}%"></i></div><span class="num">${pct(st.win)}</span></div>
+      <p class="muted" style="margin:8px 0 4px;font-size:12px">Un bloque por caso (verde = ok, rojo = falla, gris = no corrido) · tokens: ${st.tok}</p>
+      <div class="strip" id="strip">${cases().map(c => `<i class="${byCase[c] ? (byCase[c].ok ? "ok" : "ko") : ""}" data-c="${esc(c)}"></i>`).join("")}</div>`;
+  }
+  if (fossil) {
+    const rej = S.rejects.filter(r => r.h === h);
+    html += `<h3>Extinción</h3><p style="margin:0">Desplazado por <a class="link" data-h="${esc(fossil.by)}">${short(fossil.by)}</a></p>
+      ${rej.map(r => `<p class="muted" style="margin:4px 0 0">Causa: ${esc(REASON_ES[r.reason] || r.reason)} <span class="mono">${esc(r.at || "")}</span></p>`).join("")}
+      ${fossil.reg?.length ? `<p class="muted">Regresiones: ${fossil.reg.map(esc).join(", ")}</p>` : ""}`;
+  }
+  const d = $("#detail"); d.innerHTML = html;
+  d.querySelectorAll("a.link[data-h]").forEach(a => a.onclick = () => { const x = genomes().get(a.dataset.h); if (x) select(x.h); });
+  d.querySelectorAll("#strip i").forEach(i => { const r = byCaseLookup(h, i.dataset.c);
+    bindTip(i, `<b>${esc(i.dataset.c)}</b><br>${r ? `${r.ok ? "ok" : "falla"} · asiento ${esc(r.seat)} · ${esc(r.model)}` : "no corrido"}`); });
+}
+function byCaseLookup(h, c) { return S.runs.find(r => r.h === h && r.case === c); }
+let selected = null;
+function select(h) { selected = h; const x = genomes().get(h); if (x) anatomy(x); if (tab === "genomas") render(); }
+
+/* ---------- views ---------- */
+function vResumen() {
+  const G = genomes(); const isl = Object.entries(S.islands);
+  const elites = isl.reduce((a, [, e]) => a + e.length, 0);
+  const fams = {}; for (const x of G.values()) for (const l of LOCI) { const f = x.z.s?.[l]?.f; if (f) fams[f] = (fams[f] || 0) + 1; }
+  return `<div class="tiles">
+    <div class="tile"><div class="v">${S.lineage.length}</div><div class="l">genomas vivos</div></div>
+    <div class="tile"><div class="v">${S.fossils.length}</div><div class="l">fósiles</div></div>
+    <div class="tile"><div class="v">${S.rejects.length}</div><div class="l">rechazos de guardia</div></div>
+    <div class="tile"><div class="v">${S.runs.length}</div><div class="l">corridas (${cases().length} casos)</div></div>
+    <div class="tile"><div class="v">${isl.length}</div><div class="l">islas Galápagos</div></div>
+    <div class="tile"><div class="v">${elites}</div><div class="l">élites en islas</div></div>
+  </div>
+  <div class="card" style="margin-top:16px"><h2>Cómo leer esto</h2>
+    <p class="hint" style="margin:0">Un <b>genoma</b> fija qué modelo ocupa cada cámara (cromosoma), en qué cámaras se expresa cada skill y, en v2, el protocolo del Coliseo. Cuando una variante desplaza a otra, la perdedora pasa a <b>fósil</b> y no puede resucitar. Cada <b>isla Galápagos</b> es un archivo MAP-Elites de 81 celdas (rigor × eficiencia × postura × diversidad) por proyecto; las islas evolucionan aisladas y solo intercambian migrantes firmados con HMAC.</p></div>
+  <div class="card"><h2>Asientos por familia</h2><p class="hint">Cuántas veces ocupa cada familia una cámara entre todos los genomas de linaje y fósiles.</p>
+    ${Object.keys(fams).length ? `<div class="bars">${Object.entries(fams).sort((a, b) => b[1] - a[1]).map(([f, n]) => {
+      const max = Math.max(...Object.values(fams));
+      return `<span><i class="sw" style="background:${fam(f)}"></i> ${esc(f)}</span><div class="bar"><i style="width:${n / max * 100}%;background:${fam(f)}"></i></div><span class="num">${n}</span>`; }).join("")}</div>` : `<p class="empty">Sin genomas</p>`}
+  </div>
+  ${!S.sources.length ? dropZone() : ""}`;
+}
+function dropZone() {
+  return `<div class="card"><div class="drop" id="drop">Arrastra aquí <span class="mono">lineage.jsonl</span>, <span class="mono">fossils.jsonl</span>, <span class="mono">runs.jsonl</span> o una carpeta con <span class="mono">islands/&lt;proyecto&gt;/archive.jsonl</span>, o usa <b>Cargar carpeta…</b> (por defecto <span class="mono">$DARWIN_HOME</span>).</div></div>`;
+}
+
+function vGenomas() {
+  const G = [...genomes().values()];
+  if (!G.length) return `<div class="card"><p class="empty">No hay linaje cargado.</p></div>${dropZone()}`;
+  const gens = [...new Set(G.map(x => x.g))].sort((a, b) => a - b);
+  const colW = 210, rowH = 64, padX = 60, padY = 40;
+  const pos = new Map(); let maxRows = 0;
+  gens.forEach((g, gi) => { const xs = G.filter(x => x.g === g).sort((a, b) => a.h.localeCompare(b.h)); maxRows = Math.max(maxRows, xs.length);
+    xs.forEach((x, i) => pos.set(x.h, { x: padX + gi * colW, i, n: xs.length })); });
+  const H = padY * 2 + Math.max(1, maxRows - 1) * rowH + 20;
+  for (const p of pos.values()) p.y = padY + 10 + (p.i - (p.n - 1) / 2) * rowH + (maxRows - 1) * rowH / 2;
+  const W = padX * 2 + (gens.length - 1) * colW + 180;
+  let edges = "", nodes = "";
+  for (const x of G) for (const ph of x.p) { const a = pos.get(ph), b = pos.get(x.h); if (!a || !b) continue;
+    const mx = (a.x + b.x) / 2; edges += `<path class="edge" d="M${a.x},${a.y} C${mx},${a.y} ${mx},${b.y} ${b.x},${b.y}"/>`; }
+  for (const x of G) { const p = pos.get(x.h); const st = runStats(x.h);
+    const segs = LOCI.map((l, i) => { const f = x.z.s?.[l]?.f; const a0 = -Math.PI / 2 + i * Math.PI / 2, a1 = a0 + Math.PI / 2 - .12, r = 15;
+      return `<path d="M${p.x + r * Math.cos(a0)},${p.y + r * Math.sin(a0)} A${r},${r} 0 0 1 ${p.x + r * Math.cos(a1)},${p.y + r * Math.sin(a1)}" stroke="${fam(f)}" stroke-width="5" fill="none" stroke-linecap="round"/>`; }).join("");
+    nodes += `<g class="node ${selected === x.h ? "sel" : ""}" tabindex="0" data-h="${x.h}">
+      <circle cx="${p.x}" cy="${p.y}" r="26" fill="transparent"/>
+      <circle class="dot" cx="${p.x}" cy="${p.y}" r="8" fill="${x.alive ? "var(--text-primary)" : "var(--surface-1)"}" stroke="var(--text-muted)" stroke-width="2" ${x.alive ? "" : 'stroke-dasharray="3 2"'}/>
+      ${segs}
+      <text x="${p.x + 24}" y="${p.y - 2}" class="mono">${x.alive ? "" : "† "}${short(x.h)}</text>
+      <text x="${p.x + 24}" y="${p.y + 13}" style="fill:var(--text-secondary);font-size:11px">${st ? pct(st.ok) + " ok" : "sin corridas"}${x.o.length ? " · " + x.o.map(o => o.k).join("+") : ""}</text></g>`; }
+  const axis = gens.map((g, gi) => `<text x="${padX + gi * colW}" y="18" text-anchor="middle" style="fill:var(--text-secondary)">Gen ${g}</text>`).join("");
+  return `<div class="card"><h2>Árbol genealógico</h2><p class="hint">Cada nodo es un genoma; el anillo muestra la familia de las 4 cámaras (arriba→derecha→abajo→izquierda: ${LOCI.map(l => LOCUS_ES[l]).join(", ")}). Nodo hueco con † = fósil.</p>
+    ${famLegend(G)}<div style="overflow:auto"><svg width="${W}" height="${H}" role="img" aria-label="Árbol de linaje">${axis}${edges}${nodes}</svg></div></div>
+    <div class="card"><h2>Tabla de genomas</h2><table><tr><th>hash</th><th>gen</th><th>estado</th><th>mutación</th><th class="c">corridas</th><th class="c">ok</th></tr>
+    ${G.sort((a, b) => a.g - b.g).map(x => { const st = runStats(x.h); return `<tr><td><a class="link mono" data-h="${x.h}">${short(x.h)}</a></td><td>${x.g}</td><td>${x.alive ? "vivo" : "† fósil"}</td><td>${x.o.map(opText).join("; ") || "—"}</td><td class="c">${st?.n ?? 0}</td><td class="c">${st ? pct(st.ok) : "—"}</td></tr>`; }).join("")}</table></div>`;
+}
+function famLegend(G) {
+  const fs = new Set(); for (const x of G) for (const l of LOCI) { const f = (x.z || x).s?.[l]?.f; if (f) fs.add(f); }
+  return `<div class="legend">${[...fs].sort().map(f => `<span><i class="sw" style="background:${fam(f)}"></i>${esc(f)}</span>`).join("")}<span><i class="sw ring"></i>fósil</span></div>`;
+}
+
+function vFosiles() {
+  if (!S.fossils.length) return `<div class="card"><p class="empty">No hay fósiles: ninguna variante ha sido desplazada todavía.</p></div>`;
+  return `<div class="card"><h2>Registro fósil</h2><p class="hint">Variantes extintas, de la más reciente a la más antigua. Darwin rechaza cualquier intento de resucitar un hash fósil (DH-01).</p>
+    ${[...S.fossils].reverse().map(f => { const rej = S.rejects.filter(r => r.h === f.v.h); const st = runStats(f.v.h);
+      return `<div class="fossil" data-h="${f.v.h}"><div class="skull">†</div><div>
+        <div><b class="mono">${short(f.v.h)}</b> <span class="badge">gen ${f.v.g}</span>${rej.map(r => `<span class="badge dead">${esc(REASON_ES[r.reason] || r.reason)}</span>`).join("")}</div>
+        <div class="muted">desplazado por <span class="mono">${short(f.by)}</span> · el=${f.f?.el ? "sí" : "no"} · a=${pct(f.f?.a)} · ef=${pct(f.f?.ef)}${st ? ` · ${st.n} corridas, ${pct(st.ok)} ok` : ""}</div>
+        <div style="display:flex;gap:3px;margin-top:6px">${LOCI.map(l => `<i class="sw" style="width:40px;height:8px;background:${fam(f.v.z.s?.[l]?.f)}" title="${LOCUS_ES[l]}: ${esc(f.v.z.s?.[l]?.m)}"></i>`).join("")}</div>
+      </div></div>`; }).join("")}</div>`;
+}
+
+function cellColor(e) {
+  if (!e) return "var(--empty)";
+  const v = metric === "cov" ? e.f.cov : e.f.ef; const k = Math.max(0, Math.min(5, Math.floor((v || 0) * 6 - 1e-9)));
+  return `var(--seq-${k})`;
+}
+function vGalapagos() {
+  const names = Object.keys(S.islands).sort();
+  if (!names.length) return `<div class="card"><p class="empty">No hay islas materializadas. Una isla nace con ≥ 5 fixtures en <span class="mono">islands/&lt;proyecto&gt;/archive.jsonl</span>.</p></div>${dropZone()}`;
+  if (!island || !S.islands[island]) island = names[0];
+  const mig = migrants();
+  const byCell = els => { const m = {}; for (const e of els) { const cur = m[e.cell]; if (!cur || e.mode === "behavioral") m[e.cell] = e; } return m; };
+  const cards = names.map(n => { const cells = byCell(S.islands[n]); const filled = Object.keys(cells).length;
+    return `<button class="island" data-isl="${esc(n)}" aria-pressed="${n === island}"><div class="n">${esc(n)}</div>
+      <div class="muted" style="font-size:12px">${filled}/81 celdas · ${pct(filled / 81)}</div>
+      <div class="mini">${miniOrder().map(id => `<i style="background:${cellColor(cells[id])}"></i>`).join("")}</div></button>`; }).join("");
+  const cells = byCell(S.islands[island]);
+  const head = `<div></div>` + AXES[1][1].map((t, i) => `<div class="ax">${AXES[1][0]}: <b>&nbsp;${t}</b></div>`).join("");
+  let rows = "";
+  for (let r = 0; r < 3; r++) {
+    rows += `<div class="ax">${AXES[0][0]}:<br><b>${AXES[0][1][r]}</b></div>`;
+    for (let ef = 0; ef < 3; ef++) {
+      let blk = "";
+      for (let po = 0; po < 3; po++) for (let dv = 0; dv < 3; dv++) {
+        const id = r * 27 + ef * 9 + po * 3 + dv; const e = cells[id];
+        blk += `<button class="cell ${e ? "filled" : ""} ${e && mig.has(e.h) ? "mig" : ""} ${e && selected === e.h ? "sel" : ""}" data-cell="${id}" style="background:${cellColor(e)}" aria-label="celda ${id}"></button>`;
+      }
+      rows += `<div class="block">${blk}</div>`;
+    }
+  }
+  const jac = names.length > 1 ? `<div class="card"><h2>Especiación entre islas</h2><p class="hint">Jaccard de celdas ocupadas: 1 = mismo nicho, 0 = especies totalmente distintas.</p>
+    <table><tr><th></th>${names.map(n => `<th class="c">${esc(n)}</th>`).join("")}</tr>${names.map(a => `<tr><th>${esc(a)}</th>${names.map(b => {
+      const A = new Set(Object.keys(byCell(S.islands[a]))), B = new Set(Object.keys(byCell(S.islands[b])));
+      const inter = [...A].filter(x => B.has(x)).length, uni = new Set([...A, ...B]).size;
+      return `<td class="c">${a === b ? "—" : (uni ? (inter / uni).toFixed(2) : "—")}</td>`; }).join("")}</tr>`).join("")}</table></div>` : "";
+  const list = Object.values(cells).sort((a, b) => a.cell - b.cell);
+  return `<div class="islands">${cards}</div>
+  <div class="card"><h2>${esc(island)} · mapa MAP-Elites</h2>
+    <p class="hint">Bloques = rigor × eficiencia. Dentro de cada bloque: filas = postura (${AXES[2][1].join(" → ")}), columnas = diversidad (${AXES[3][1].join(" → ")}). Cada celda guarda la mejor élite de ese nicho.</p>
+    <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+      <span class="muted">Color:</span>
+      <button data-metric="cov" aria-pressed="${metric === "cov"}">cobertura (cov)</button>
+      <button data-metric="ef" aria-pressed="${metric === "ef"}">eficiencia (ef)</button>
+      <span class="seqlegend">0% ${[0, 1, 2, 3, 4, 5].map(k => `<i style="background:var(--seq-${k})"></i>`).join("")} 100%</span>
+      <span class="seqlegend"><i style="background:var(--empty);width:12px;height:12px;border-radius:3px"></i> vacía</span>
+      <span class="seqlegend"><i style="width:12px;height:12px;border-radius:50%;border:2px solid var(--text-secondary);background:transparent"></i> migrante (en ≥ 2 islas)</span>
+      <button id="astable">Ver como tabla</button>
+    </div>
+    <div class="mapgrid" id="map">${head}${rows}</div>
+    <div id="tbl" class="hidden"><table><tr><th>celda</th><th>rigor/ef/postura/div</th><th>modo</th><th>formato</th><th>rondas</th><th>crítica</th><th class="c">cov</th><th class="c">ef</th><th>hash</th></tr>
+      ${list.map(e => `<tr><td>${e.cell}</td><td class="mono">${e.coord.join("/")}</td><td>${esc(e.mode)}</td><td>${esc(e.z.c?.fm ?? "—")}</td><td>${esc(e.z.c?.rd ?? "—")}</td><td>${esc(e.z.c?.cr ?? "—")}</td><td class="c">${pct(e.f.cov)}</td><td class="c">${pct(e.f.ef)}</td><td><a class="link mono" data-cell="${e.cell}">${short(e.h)}</a></td></tr>`).join("")}</table></div>
+  </div>${jac}`;
+}
+function miniOrder() { const out = []; for (let r = 0; r < 3; r++) for (let po = 0; po < 3; po++) for (let ef = 0; ef < 3; ef++) for (let dv = 0; dv < 3; dv++) out.push(r * 27 + ef * 9 + po * 3 + dv); return out; }
+
+/* ---------- render & wiring ---------- */
+function render() {
+  const v = $("#view");
+  v.innerHTML = { resumen: vResumen, genomas: vGenomas, fosiles: vFosiles, galapagos: vGalapagos }[tab]();
+  $("#src").textContent = S.sources.length ? "Fuente: " + S.sources.join(" + ") : "Sin datos cargados";
+  v.querySelectorAll("[data-h]").forEach(el => { el.addEventListener("click", () => select(el.dataset.h));
+    el.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(el.dataset.h); } });
+    if (el.matches("g.node")) { const x = genomes().get(el.dataset.h); const st = runStats(x.h);
+      bindTip(el, `<b class="mono">${short(x.h)}</b> · gen ${x.g} · ${x.alive ? "vivo" : "fósil"}<br>${LOCI.map(l => `${LOCUS_ES[l]}: ${esc(x.z.s?.[l]?.m)}`).join("<br>")}${st ? `<br>${st.n} corridas · ${pct(st.ok)} ok` : ""}`); } });
+  v.querySelectorAll("[data-isl]").forEach(b => b.onclick = () => { island = b.dataset.isl; render(); });
+  v.querySelectorAll("[data-metric]").forEach(b => b.onclick = () => { metric = b.dataset.metric; render(); });
+  const at = $("#astable", v); if (at) at.onclick = () => { $("#map", v).classList.toggle("hidden"); $("#tbl", v).classList.toggle("hidden");
+    at.textContent = $("#tbl", v).classList.contains("hidden") ? "Ver como tabla" : "Ver como mapa"; };
+  v.querySelectorAll("[data-cell]").forEach(c => {
+    const e = (S.islands[island] || []).filter(x => x.cell === +c.dataset.cell).sort((a, b) => (b.mode === "behavioral") - (a.mode === "behavioral"))[0];
+    const id = +c.dataset.cell; const co = [Math.floor(id / 27), Math.floor(id / 9) % 3, Math.floor(id / 3) % 3, id % 3];
+    if (c.classList.contains("cell")) bindTip(c, `<b>Celda ${id}</b><br>${AXES.map((a, i) => `${a[0]}: ${a[1][co[i]]}`).join("<br>")}` +
+      (e ? `<hr style="border:0;border-top:1px solid var(--border)">élite <span class="mono">${short(e.h)}</span> (${esc(e.mode)})<br>Coliseo: ${esc(e.z.c?.fm ?? "—")}, ${esc(e.z.c?.rd ?? "—")} rondas, ${esc(e.z.c?.cr ?? "—")}<br>cov ${pct(e.f.cov)} · ef ${pct(e.f.ef)}` : "<br><i>vacía</i>"));
+    if (e) c.onclick = () => { selected = e.h; anatomy({ h: e.h, z: e.z, elite: e, islandName: island }); render(); };
+  });
+  const drop = $("#drop", v);
+  if (drop) { drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); }; drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = async e => { e.preventDefault(); drop.classList.remove("over"); await loadDropped(e.dataTransfer); }; }
+}
+async function loadDropped(dt) {
+  const files = [];
+  const walk = (entry, path) => new Promise(res => {
+    if (entry.isFile) entry.file(f => { files.push({ f, path: path + f.name }); res(); });
+    else if (entry.isDirectory) { const rd = entry.createReader(); const all = []; const next = () => rd.readEntries(async es => {
+      if (!es.length) { for (const e of all) await walk(e, path + entry.name + "/"); res(); } else { all.push(...es); next(); } }); next(); }
+    else res(); });
+  for (const it of dt.items) { const en = it.webkitGetAsEntry?.(); if (en) await walk(en, ""); }
+  let any = false;
+  for (const { f, path } of files) if (/(lineage|fossils|guard_rejects|runs|archive)\.jsonl$/.test(f.name)) { ingest(path, await f.text()); any = true; }
+  if (any) S.sources.push("arrastre"); render();
+}
+
+$("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-tab]"); if (!b) return; tab = b.dataset.tab;
+  $("#tabs").querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b)); render(); });
+$("#pick").addEventListener("change", e => loadFiles(e.target.files));
+$("#theme").onclick = () => { const r = document.documentElement; const dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  r.dataset.theme = dark ? "light" : "dark"; };
+
+const snap = $("#snapshot").textContent.trim();
+if (snap) { try { const s = JSON.parse(snap); for (const [p, t] of Object.entries(s.files || {})) ingest(p, t); S.sources.push(s.label || "instantánea"); } catch { /* ignore malformed snapshot */ } }
+render();
+</script>
+</body>
+</html>

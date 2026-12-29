@@ -79,12 +79,18 @@ fn make_beh(h: &str, case: &str, ok: bool, cov: f64, win: bool, tok: u64) -> Run
         seat: Some("lower_house".into()),
         judge_model: Some("gemini-4-neon".into()),
         judge_family: Some("Google".into()),
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     }
 }
 
 #[test]
 #[cfg(feature = "core-fixtures")]
-fn dk03_holdout_is_immutable_and_15_behavioral_fixtures_run_deterministically() {
+fn dk03_holdout_is_immutable_and_38_behavioral_fixtures_run_deterministically() {
     let cat = base();
     let breaches = check(&[".parlamento/holdout/manifest.toml".into()], &cat, &cat);
     assert_eq!(breaches.len(), 1);
@@ -93,7 +99,7 @@ fn dk03_holdout_is_immutable_and_15_behavioral_fixtures_run_deterministically() 
     let manifest =
         HoldoutManifest::parse(include_str!("../../../.parlamento/holdout/manifest.toml")).unwrap();
     let behavioral = manifest.cases_by_mode(Mode::Behavioral);
-    assert_eq!(behavioral.len(), 15);
+    assert_eq!(behavioral.len(), 38);
     for c in behavioral {
         assert!(!c.expected_invariants.is_empty(), "fixture sin invariantes: {}", c.id);
         let good_artifact = format!(
@@ -120,6 +126,7 @@ fn dk04_and_dk05_ledger_caps_batch_discount_and_secret_redaction() {
         campaign_cap_cents: 800,
         monthly_cap_cents: 1_200,
         weekly_sub_tokens_cap: 10_000,
+        ..BudgetLimits::default()
     };
     let e1 = LedgerEntry {
         ts: "2026-12-13T00:00:00Z".into(),

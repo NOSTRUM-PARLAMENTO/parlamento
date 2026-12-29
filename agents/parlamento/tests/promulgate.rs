@@ -87,6 +87,9 @@ fn fast_track_promulgates_plan_only_without_adr() {
     )
     .unwrap();
     assert!(!report.adr_created);
+    let hint = report.publish_with.as_ref().expect("promulgar nombra el paso de publicación");
+    assert_eq!((hint.server, hint.tool), ("inquisitor", "git_ship"));
+    assert!(hint.files.iter().any(|f| f == "docs/plans/001-motor-parlamentario.md"), "{:?}", hint.files);
     assert!(root.join("docs/plans/001-motor-parlamentario.md").is_file());
     assert!(!root.join("docs/adr").exists());
     let plan = fs::read_to_string(root.join("docs/plans/001-motor-parlamentario.md")).unwrap();
@@ -304,4 +307,41 @@ fn rollback_removes_new_empty_directories_for_adr_and_plans() {
     assert!(!docs.join("plans/001-motor-parlamentario.md").exists());
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn streamed_file_digest_matches_whole_buffer_digest_at_block_edges() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("receipt-digest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for size in [0usize, 1, 63, 64, 65, 8_191, 8_192, 8_193, 65_536, 1_048_583] {
+        let bytes: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+        let path = dir.join(format!("f{size}"));
+        std::fs::write(&path, &bytes).unwrap();
+        let want: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parlamento::output::receipt::file_sha256(&path).unwrap(), want, "tamaño {size}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Recibo sellado con el código anterior a la migración (`xlang/base`): la firma y los
+/// digests deben seguir coincidiendo, o `verify-receipt` rechazaría decretos ya emitidos.
+#[test]
+fn receipts_sealed_before_the_migration_still_verify() {
+    use parlamento::output::receipt::{self, DecreeReceipt};
+    const GOLDEN: &str = r#"{"session_id":"golden","project_path":"@ROOT@","track":"tech","artifact_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","task_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verdicts":{"lower_house":"PASS","senate":"CHANGES_REQUESTED"},"files":{"docs/decree.md":"b979e17a4e147685e5c2df66ad2d316b7665ddb2896ff60fcab25cea0675b048","empty.txt":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},"chosen_option":"B","ts":"2026-12-22T00:00:00Z","mode":"signed","hmac":"b662907f3e980f2c1ef1619014b374a2b6f71bb051f319fe3951612065d68a62"}"#;
+    let golden: DecreeReceipt = serde_json::from_str(GOLDEN).unwrap();
+    let resealed = receipt::seal(golden.clone(), Some(b"golden-key-xlang")).unwrap();
+    assert_eq!(resealed, golden, "la firma HMAC cambió respecto al recibo anterior");
+
+    let dir = std::env::temp_dir().join(format!("parlamento-golden-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let body: Vec<u8> = (0..200_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(dir.join("docs/decree.md"), &body).unwrap();
+    std::fs::write(dir.join("empty.txt"), b"").unwrap();
+    let files = receipt::hash_files(&dir, &golden.files.keys().cloned().collect::<Vec<_>>()).unwrap();
+    assert_eq!(files, golden.files);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -16,7 +16,9 @@ use darwin_core::genome_v2::{GenomeAdapter, ParlamentoAdapter};
 use darwin_core::guard::{check_parlamento_catalog, check_paths, ALLOW, CATALOG, IMMUTABLE};
 use darwin_core::mutate::{brood, Variant};
 use darwin_core::store::Store;
-use darwin_core::surrogate::{propose_guided, ContextualBandit, FeatureRow, Prediction, Surrogate};
+use darwin_core::surrogate::{
+    propose_guided, ContextualBandit, FeatureRow, Prediction, Surrogate, FEATURE_DIM,
+};
 use darwin_core::Code;
 use serde_json::{json, Value};
 
@@ -58,6 +60,12 @@ fn mk_run(h: &str, m: Mode, case: &str, tok: u64, ok: bool, cov: f64) -> Run {
         seat: None,
         judge_model: None,
         judge_family: None,
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     }
 }
 
@@ -230,7 +238,7 @@ fn dh05_nan_inf_replay_failure_and_behavioral_precedence() {
             "nan_surrogate"
         }
         fn fit(&mut self, _rows: &[FeatureRow]) {}
-        fn predict(&self, x: &[f64; 6]) -> Prediction {
+        fn predict(&self, x: &[f64; FEATURE_DIM]) -> Prediction {
             let acq = if x[1] > 0.5 { f64::NAN } else { 0.8 };
             Prediction {
                 p_el: 1.0,
@@ -244,8 +252,8 @@ fn dh05_nan_inf_replay_failure_and_behavioral_precedence() {
         &gate_runs,
         &NanSurrogate,
         vec![
-            (g_nan, [1.0, 0.9, 0.25, 0.5, 0.5, 0.1]),
-            (g_good.clone(), [1.0, 0.1, 0.25, 0.5, 0.5, 0.1]),
+            (g_nan, [1.0, 0.9, 0.25, 0.5, 0.5, 0.1, 0.2, 0.0]),
+            (g_good.clone(), [1.0, 0.1, 0.25, 0.5, 0.5, 0.1, 0.2, 0.0]),
         ],
         1,
         f64::NAN,
@@ -279,6 +287,7 @@ fn dh06_promotion_deduplicates_cases_and_ledger_audits_rejected_prechecks() {
         campaign_cap_cents: 200,
         monthly_cap_cents: 500,
         weekly_sub_tokens_cap: 10_000,
+        ..BudgetLimits::default()
     };
     let secret_cid = concat!("camp-", "sk-ant-", "1234567890abcdef1234");
     assert_eq!(

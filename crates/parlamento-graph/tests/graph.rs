@@ -332,3 +332,27 @@ fn lossless_roundtrip_on_existing_repo_adrs_if_present() {
         assert_eq!(orig.extra_sections, reparsed.extra_sections, "extra_sections mismatch in {name}");
     }
 }
+
+#[test]
+fn query_bytes_used_matches_serde_json_with_escapes_and_unicode() {
+    let mut graph = Graph::default();
+    let mut dec = sample_decision("ADR-0042", Scope::Global, vec!["rust", "quote\"tag"]);
+    dec.title = "Título con \"comillas\", \\barra\\ y\ttab".into();
+    dec.decision = "Resumen con \u{0007} control y UTF-8 áéíóú…".into();
+    graph.decisions.insert(dec.id.clone(), dec);
+
+    let by_id = query_context(
+        &graph,
+        &ContextQuery {
+            id: Some("ADR-0042".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected_id_bytes = serde_json::to_vec(&by_id.nodes[0]).unwrap().len();
+    assert_eq!(by_id.bytes_used, expected_id_bytes);
+
+    let by_list = query_context(&graph, &ContextQuery::default()).unwrap();
+    let expected_list_bytes = 2 + serde_json::to_vec(&by_list.nodes[0]).unwrap().len() + 1;
+    assert_eq!(by_list.bytes_used, expected_list_bytes);
+}

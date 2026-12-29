@@ -256,6 +256,12 @@ fn p16_11_plan14_gate_requires_200_clean_runs_and_evolve_block_enforces_240_char
         seat: None,
         judge_model: None,
         judge_family: None,
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     };
 
     // DK-02: 242 constant-validity Mode::Replay runs NEVER open Plan 014.
@@ -351,7 +357,7 @@ fn d13_02_and_d13_05_holdout_manifest_and_drift_validation() {
     let manifest_text = include_str!("../../../.parlamento/holdout/manifest.toml");
     let manifest = HoldoutManifest::parse(manifest_text).unwrap();
     assert!(manifest.cases_by_mode(Mode::Replay).len() >= 26);
-    assert_eq!(manifest.cases_by_mode(Mode::Behavioral).len(), 15);
+    assert_eq!(manifest.cases_by_mode(Mode::Behavioral).len(), 38);
     assert_eq!(manifest.seed_k5_cases().len(), 5);
 
     // Unregistered behavioral case -> Code::Case.
@@ -391,6 +397,12 @@ fn d13_02_and_d13_05_holdout_manifest_and_drift_validation() {
         seat: Some("lower_house".into()),
         judge_model: None,
         judge_family: None,
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     };
     assert!(validate_drift(&ok_run, &v2.seats, true).is_ok());
 

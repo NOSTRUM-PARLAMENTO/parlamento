@@ -119,7 +119,7 @@ class DecisionOption {
   id string @description("Identificador corto y unico, por ejemplo A")
   label string @description("Que hace esta opcion, en una frase")
   tradeoff string @description("Que se gana y que se pierde frente a las demas")
-  recommended bool @description("true en la opcion que recomienda la Presidencia; como maximo una")
+  recommended bool? @description("true en la opcion que recomienda la Presidencia; como maximo una. Omitido equivale a false")
 }
 
 class PresidentialDecree {
@@ -201,7 +201,7 @@ function AuditBill(
     Comision asignada: {{ committee }}.
     Regla de Voto Constructivo: prohibido vetar o pedir cambios solo senalando defectos. Toda objecion con score > 15 (probability * impact) o veredicto distinto de PASS exige constructive_alternative y unblock_criteria concretos.
     Si el riesgo maximo es menor a 10, aplica silencio positivo y aprueba con PASS anotando los riesgos menores.
-    {% if committee == "TECH" %}
+    {% if committee == "TECH" or track == "PLENARY_COLOSSEUM" %}
     Deletion Test: si se borra la capa propuesta, di si la complejidad desaparece o pasa a los llamadores. Objeta la capa si desaparece.
     Toda abstraccion nueva nombra los llamadores que migra y el codigo que borra.
     {% endif %}

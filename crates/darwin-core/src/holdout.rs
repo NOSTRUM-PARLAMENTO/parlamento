@@ -8,6 +8,7 @@ use serde_json::json;
 use crate::budget::Mode;
 use crate::fitness::Run;
 use crate::genome::Seat;
+use crate::perturb::is_adversarial_case_id;
 use crate::{Code, Fault, Res};
 
 pub const DEFAULT_MANIFEST: &str = ".parlamento/holdout/manifest.toml";
@@ -59,6 +60,44 @@ pub struct HoldoutCase {
     /// ISO date (`YYYY-MM-DD`) of the underlying event for post-cutoff verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_date: Option<String>,
+    /// Expected verdict (`PASS`, `CHANGES_REQUESTED`, `BLOCKED`) for non-PASS balance (`S2-ADR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_verdict: Option<String>,
+}
+
+/// Summary of `Plan 028` `P1-DK11` static dataset readiness (`>= 30` real cases, `>= 30%` non-PASS,
+/// `>= 10` distinct repos in `sealed_test`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dk11Summary {
+    pub real_behavioral_cases: usize,
+    pub non_pass_cases: usize,
+    pub non_pass_ratio: f64,
+    pub sealed_test_repos: usize,
+    pub meets_dk11_static: bool,
+}
+
+/// Operational revert filter (`Plan 028` S1-ORACLE): excludes CI, dependency bumps, lockfile,
+/// formatting, and release-chore reverts so only architectural/multi-module signals enter the oracle.
+pub fn is_operational_revert(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    const NOISE_MARKERS: &[&str] = &[
+        "dependabot",
+        "renovate",
+        "bump ",
+        "lockfile",
+        "cargo.lock",
+        "package-lock",
+        "ci:",
+        "ci(",
+        "github actions",
+        "workflow",
+        "release v",
+        "chore(release)",
+        "chore(deps)",
+        "formatting",
+        "rustfmt",
+    ];
+    NOISE_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 impl HoldoutCase {
@@ -372,6 +411,46 @@ impl HoldoutManifest {
             .iter()
             .filter(|c| c.mode == Mode::Behavioral && c.seed_k5 && !c.is_sealed())
             .collect()
+    }
+
+    /// Evaluates static `P1-DK11` balance (`>= 30` real non-synthetic behavioral cases, `>= 30%`
+    /// non-PASS verdict share, and `>= 10` distinct repos in `sealed_test`).
+    pub fn dk11_summary(&self) -> Dk11Summary {
+        let mut real_behavioral_cases = 0usize;
+        let mut non_pass_cases = 0usize;
+        let mut sealed_repos: BTreeSet<&str> = BTreeSet::new();
+        for c in &self.cases {
+            if c.mode == Mode::Behavioral
+                && c.origin != Some(CaseOrigin::Synthetic)
+                && !is_adversarial_case_id(&c.id)
+            {
+                real_behavioral_cases += 1;
+                if c.expected_verdict
+                    .as_deref()
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("PASS"))
+                {
+                    non_pass_cases += 1;
+                }
+                if c.is_sealed() {
+                    sealed_repos.insert(c.effective_repo_hash());
+                }
+            }
+        }
+        let non_pass_ratio = if real_behavioral_cases == 0 {
+            0.0
+        } else {
+            non_pass_cases as f64 / real_behavioral_cases as f64
+        };
+        let sealed_test_repos = sealed_repos.len();
+        let meets_dk11_static =
+            real_behavioral_cases >= 30 && non_pass_ratio >= 0.30 && sealed_test_repos >= 10;
+        Dk11Summary {
+            real_behavioral_cases,
+            non_pass_cases,
+            non_pass_ratio,
+            sealed_test_repos,
+            meets_dk11_static,
+        }
     }
 }
 

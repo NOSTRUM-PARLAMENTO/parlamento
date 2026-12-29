@@ -158,33 +158,114 @@ pub const EPISTEMIC_TAGS: &[&str] = &[
     "[pending data",
 ];
 
-const ES_STOPWORDS: &[&str] = &[
-    "el", "la", "los", "las", "de", "del", "para", "con", "sin", "por", "una", "uno", "que", "solo", "usa", "ejecuta",
-];
+#[inline]
+fn is_es_stopword(tok: &[u8]) -> bool {
+    match tok.len() {
+        2 => matches!(tok, b"el" | b"la" | b"de"),
+        3 => matches!(
+            tok,
+            b"los" | b"las" | b"del" | b"con" | b"sin" | b"por" | b"una" | b"uno" | b"que" | b"usa"
+        ),
+        4 => matches!(tok, b"para" | b"solo"),
+        7 => tok == b"ejecuta",
+        _ => false,
+    }
+}
 
-const EN_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "without", "from", "that", "this", "only", "must", "should", "when", "run", "use",
-];
+#[inline]
+fn is_en_stopword(tok: &[u8]) -> bool {
+    match tok.len() {
+        3 => matches!(tok, b"the" | b"and" | b"for" | b"run" | b"use"),
+        4 => matches!(
+            tok,
+            b"with" | b"from" | b"that" | b"this" | b"only" | b"must" | b"when"
+        ),
+        6 => tok == b"should",
+        7 => tok == b"without",
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_es_accent(c: char) -> bool {
+    matches!(
+        c,
+        'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü' | 'ñ' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú' | 'Ü' | 'Ñ'
+    )
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || (0x09..=0x0D).contains(&b)
+}
 
 pub fn detect_language(text: &str) -> DetectedLang {
     let mut es_hits = 0usize;
     let mut en_hits = 0usize;
-    for raw in text.split_whitespace() {
-        let token = raw
-            .trim_matches(|c: char| !c.is_alphabetic())
-            .to_lowercase();
-        if token.is_empty() {
+    let mut ascii_buf = [0u8; 8];
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        while i < n {
+            let b = bytes[i];
+            if b < 0x80 {
+                if is_ascii_ws(b) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            break;
+        }
+        if i >= n {
+            break;
+        }
+        let wstart = i;
+        while i < n {
+            let b = bytes[i];
+            if b < 0x80 {
+                if is_ascii_ws(b) {
+                    break;
+                }
+                i += 1;
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+        }
+        let trimmed = text[wstart..i].trim_matches(|c: char| !c.is_alphabetic());
+        if trimmed.is_empty() {
             continue;
         }
-        if ES_STOPWORDS.contains(&token.as_str())
-            || token.chars().any(|c| "áéíóúüñ".contains(c))
-        {
+        if trimmed.is_ascii() {
+            let tb = trimmed.as_bytes();
+            if tb.len() <= 7 {
+                for (dst, &src) in ascii_buf[..tb.len()].iter_mut().zip(tb) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                let low = &ascii_buf[..tb.len()];
+                if is_es_stopword(low) {
+                    es_hits += 1;
+                }
+                if is_en_stopword(low) {
+                    en_hits += 1;
+                }
+            }
+        } else if trimmed.chars().any(is_es_accent) {
             es_hits += 1;
         }
-        if EN_STOPWORDS.contains(&token.as_str()) {
-            en_hits += 1;
-        }
     }
+
     match (es_hits, en_hits) {
         (0, 0) => DetectedLang::Mixed,
         (es, en) if es >= en * 2 && es > 0 => DetectedLang::Es,
@@ -193,7 +274,11 @@ pub fn detect_language(text: &str) -> DetectedLang {
     }
 }
 
+#[inline]
 pub fn has_epistemic_tag(line_lower: &str) -> bool {
+    if !line_lower.as_bytes().contains(&b'[') {
+        return false;
+    }
     EPISTEMIC_TAGS.iter().any(|tag| line_lower.contains(tag))
 }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -64,14 +65,19 @@ pub fn validate_options(options: &[DecisionOption]) -> Result<(), String> {
             options.len()
         ));
     }
-    let mut ids = std::collections::BTreeSet::new();
-    for option in options {
+    let mut seen = [""; OPTIONS_MAX];
+    let mut recommended_count = 0usize;
+    for (seen_len, option) in options.iter().enumerate() {
         let id = option.id.trim();
-        if id.is_empty() || option.label.trim().is_empty() || !ids.insert(id) {
+        if id.is_empty() || option.label.trim().is_empty() || seen[..seen_len].contains(&id) {
             return Err(format!("E_CHOICE: cada opción necesita id único y label; revisa `{id}`."));
         }
+        seen[seen_len] = id;
+        if option.recommended == Some(true) {
+            recommended_count += 1;
+        }
     }
-    if options.iter().filter(|option| option.recommended).count() > 1 {
+    if recommended_count > 1 {
         return Err("E_CHOICE: como máximo una opción puede ser recommended.".into());
     }
     Ok(())
@@ -113,66 +119,103 @@ pub fn grill_required(track: Track) -> bool {
 
 /// Brief parts the task does not state as a `Parte:` line.
 pub fn missing_brief_parts(task: &str) -> Vec<&'static str> {
-    let stated: Vec<String> = task
-        .lines()
-        .map(|line| {
-            line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '#'))
-                .to_lowercase()
-        })
-        .collect();
-    BRIEF_PARTS
-        .iter()
-        .map(|(part, _)| *part)
-        .filter(|part| {
-            !stated.iter().any(|line| {
-                line.strip_prefix(part)
-                    .is_some_and(|rest| rest.trim_start_matches('*').starts_with(':'))
-            })
-        })
-        .collect()
+    let mut found_mask: u8 = 0;
+    for line in task.lines() {
+        let trimmed =
+            line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '#'));
+        for (idx, (part, _)) in BRIEF_PARTS.iter().enumerate() {
+            if (found_mask & (1 << idx)) != 0 {
+                continue;
+            }
+            if trimmed.len() > part.len()
+                && trimmed.is_char_boundary(part.len())
+                && trimmed[..part.len()].eq_ignore_ascii_case(part)
+            {
+                let rest = trimmed[part.len()..].trim_start_matches('*');
+                if rest.starts_with(':') {
+                    found_mask |= 1 << idx;
+                }
+            }
+        }
+        if found_mask == 0b1_1111 {
+            return Vec::new();
+        }
+    }
+    let mut missing = Vec::with_capacity(BRIEF_PARTS.len());
+    for (idx, (part, _)) in BRIEF_PARTS.iter().enumerate() {
+        if (found_mask & (1 << idx)) == 0 {
+            missing.push(*part);
+        }
+    }
+    missing
 }
 pub const DISSENT_MAX_ITEMS: usize = 5;
 pub const DISSENT_MAX_CHARS: usize = 160;
 
+fn flatten_and_bound(prefix: &str, body: &str) -> String {
+    let mut flat = String::with_capacity(prefix.len() + 1 + body.len().min(DISSENT_MAX_CHARS + 16));
+    let mut first = true;
+    for word in prefix.split_whitespace().chain(body.split_whitespace()) {
+        if !first {
+            flat.push(' ');
+        }
+        first = false;
+        flat.push_str(word);
+    }
+    if flat.chars().count() <= DISSENT_MAX_CHARS {
+        flat
+    } else {
+        let mut cut: String = flat.chars().take(DISSENT_MAX_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
 /// Objections of reviewing chambers that did not PASS, copied literally and bounded so an ADR
 /// never exceeds its line limit. No LLM summarizes them.
 pub fn dissent(receipts: &[Receipt], artifact: &str, task: &str) -> Vec<String> {
-    let latest = current_results(receipts, artifact, task);
-    let mut items = Vec::new();
+    let state = SessionState::scan(receipts, artifact, task);
+    let mut items = Vec::with_capacity(DISSENT_MAX_ITEMS);
     for chamber in [Chamber::Senate, Chamber::Budget] {
-        let Some(receipt) = latest.get(&chamber).filter(|r| r.verdict != "PASS") else {
+        if items.len() >= DISSENT_MAX_ITEMS {
+            break;
+        }
+        let Some(receipt) = state.get(chamber).filter(|r| r.verdict != "PASS") else {
             continue;
         };
-        let objections: Vec<String> = receipt.payload["objections"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|o| Some(format!("`{}`: {}", o["task_id"].as_str()?, o["defect"].as_str()?)))
-            .collect();
-        let lines = if objections.is_empty() { receipt.findings.clone() } else { objections };
-        items.extend(lines.into_iter().map(|line| format!("{} {line}", chamber.as_str())));
+        let mut added_obj = false;
+        if let Some(objs) = receipt.payload["objections"].as_array() {
+            for o in objs {
+                if let (Some(tid), Some(def)) = (o["task_id"].as_str(), o["defect"].as_str()) {
+                    added_obj = true;
+                    if items.len() < DISSENT_MAX_ITEMS {
+                        let body = format!("`{tid}`: {def}");
+                        items.push(flatten_and_bound(chamber.as_str(), &body));
+                    }
+                }
+            }
+        }
+        if !added_obj {
+            for finding in &receipt.findings {
+                if items.len() >= DISSENT_MAX_ITEMS {
+                    break;
+                }
+                items.push(flatten_and_bound(chamber.as_str(), finding));
+            }
+        }
     }
     items
-        .into_iter()
-        .take(DISSENT_MAX_ITEMS)
-        .map(|item| {
-            let flat = item.split_whitespace().collect::<Vec<_>>().join(" ");
-            if flat.chars().count() <= DISSENT_MAX_CHARS {
-                flat
-            } else {
-                let cut: String = flat.chars().take(DISSENT_MAX_CHARS - 1).collect();
-                format!("{cut}…")
-            }
-        })
-        .collect()
 }
 
 /// Hides model identity from previous results so a reviewer judges the content, not the author.
 pub fn redact_identities(text: &str, tokens: &[String]) -> String {
-    tokens
-        .iter()
-        .filter(|token| !token.is_empty())
-        .fold(text.to_string(), |acc, token| acc.replace(token.as_str(), BLIND_MARK))
+    let mut out = Cow::Borrowed(text);
+    for token in tokens {
+        if !token.is_empty() && out.contains(token.as_str()) {
+            out = Cow::Owned(out.replace(token.as_str(), BLIND_MARK));
+        }
+    }
+    out.into_owned()
 }
 
 #[derive(Debug, Serialize)]
@@ -212,15 +255,19 @@ pub fn digest(value: &str) -> String {
 }
 
 pub fn required_chambers(track: Track) -> Vec<Chamber> {
+    required_chambers_slice(track).to_vec()
+}
+
+fn required_chambers_slice(track: Track) -> &'static [Chamber] {
     match track {
-        Track::FastTrack => vec![Chamber::LowerHouse, Chamber::Guard, Chamber::President],
-        Track::Committee | Track::Urgent => vec![
+        Track::FastTrack => &[Chamber::LowerHouse, Chamber::Guard, Chamber::President],
+        Track::Committee | Track::Urgent => &[
             Chamber::LowerHouse,
             Chamber::Senate,
             Chamber::Guard,
             Chamber::President,
         ],
-        Track::PlenaryColosseum => vec![
+        Track::PlenaryColosseum => &[
             Chamber::LowerHouse,
             Chamber::Senate,
             Chamber::Budget,
@@ -230,15 +277,27 @@ pub fn required_chambers(track: Track) -> Vec<Chamber> {
     }
 }
 
-fn prerequisites(chamber: Chamber, track: Track) -> Vec<Chamber> {
+fn prerequisites_slice(chamber: Chamber, track: Track) -> &'static [Chamber] {
     match chamber {
-        Chamber::LowerHouse => vec![],
-        Chamber::Senate => vec![Chamber::LowerHouse],
-        Chamber::Budget => vec![Chamber::LowerHouse],
-        Chamber::Guard | Chamber::President => required_chambers(track)
-            .into_iter()
-            .take_while(|required| *required != chamber)
-            .collect(),
+        Chamber::LowerHouse => &[],
+        Chamber::Senate | Chamber::Budget => &[Chamber::LowerHouse],
+        Chamber::Guard => match track {
+            Track::FastTrack => &[Chamber::LowerHouse],
+            Track::Committee | Track::Urgent => &[Chamber::LowerHouse, Chamber::Senate],
+            Track::PlenaryColosseum => &[Chamber::LowerHouse, Chamber::Senate, Chamber::Budget],
+        },
+        Chamber::President => match track {
+            Track::FastTrack => &[Chamber::LowerHouse, Chamber::Guard],
+            Track::Committee | Track::Urgent => {
+                &[Chamber::LowerHouse, Chamber::Senate, Chamber::Guard]
+            }
+            Track::PlenaryColosseum => &[
+                Chamber::LowerHouse,
+                Chamber::Senate,
+                Chamber::Budget,
+                Chamber::Guard,
+            ],
+        },
     }
 }
 
@@ -256,22 +315,101 @@ fn invalidates(chamber: Chamber) -> &'static [Chamber] {
     }
 }
 
+struct SessionState<'a> {
+    artifact_hash: String,
+    task_hash: String,
+    latest: [Option<&'a Receipt>; 5],
+    debate_rounds_used: usize,
+}
+
+impl<'a> SessionState<'a> {
+    fn scan(receipts: &'a [Receipt], artifact: &str, task: &str) -> Self {
+        let artifact_hash = digest(artifact);
+        let task_hash = digest(task);
+        let mut latest = [None; 5];
+        let mut debate_rounds_used = 0usize;
+        for receipt in receipts {
+            if receipt.artifact_hash != artifact_hash || receipt.task_hash != task_hash {
+                continue;
+            }
+            if receipt.chamber == Chamber::Senate {
+                debate_rounds_used += 1;
+            }
+            for &downstream in invalidates(receipt.chamber) {
+                latest[downstream.index()] = None;
+            }
+            latest[receipt.chamber.index()] = Some(receipt);
+        }
+        Self {
+            artifact_hash,
+            task_hash,
+            latest,
+            debate_rounds_used,
+        }
+    }
+
+    #[inline]
+    fn get(&self, chamber: Chamber) -> Option<&'a Receipt> {
+        self.latest[chamber.index()]
+    }
+
+    fn context_hash(&self, chamber: Chamber, track: Track, artifact: &str, task: &str) -> String {
+        struct PrevSeq<'b> {
+            items: [Option<&'b Receipt>; 4],
+            len: usize,
+        }
+        impl Serialize for PrevSeq<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(self.len))?;
+                for item in &self.items[..self.len] {
+                    if let Some(r) = item {
+                        seq.serialize_element(r)?;
+                    }
+                }
+                seq.end()
+            }
+        }
+        #[derive(Serialize)]
+        struct RefHashInput<'b> {
+            chamber: &'b str,
+            track: &'b str,
+            artifact: &'b str,
+            task: &'b str,
+            previous: PrevSeq<'b>,
+        }
+        let mut items = [None; 4];
+        let mut len = 0usize;
+        for &key in prerequisites_slice(chamber, track) {
+            if let Some(r) = self.get(key) {
+                items[len] = Some(r);
+                len += 1;
+            }
+        }
+        digest(
+            &serde_json::to_string(&RefHashInput {
+                chamber: chamber.as_str(),
+                track: track.as_str(),
+                artifact,
+                task,
+                previous: PrevSeq { items, len },
+            })
+            .expect("context hash"),
+        )
+    }
+}
+
 pub fn current_results(
     receipts: &[Receipt],
     artifact: &str,
     task: &str,
 ) -> HashMap<Chamber, Receipt> {
-    let artifact_hash = digest(artifact);
-    let task_hash = digest(task);
-    let mut latest = HashMap::new();
-    for receipt in receipts {
-        if receipt.artifact_hash != artifact_hash || receipt.task_hash != task_hash {
-            continue;
+    let state = SessionState::scan(receipts, artifact, task);
+    let mut latest = HashMap::with_capacity(5);
+    for chamber in Chamber::ALL {
+        if let Some(receipt) = state.get(chamber) {
+            latest.insert(chamber, receipt.clone());
         }
-        for downstream in invalidates(receipt.chamber) {
-            latest.remove(downstream);
-        }
-        latest.insert(receipt.chamber, receipt.clone());
     }
     latest
 }
@@ -282,9 +420,9 @@ pub fn debate_rounds_used(receipts: &[Receipt], artifact: &str, task: &str) -> u
     receipts
         .iter()
         .filter(|receipt| {
-            receipt.artifact_hash == artifact_hash
+            receipt.chamber == Chamber::Senate
+                && receipt.artifact_hash == artifact_hash
                 && receipt.task_hash == task_hash
-                && receipt.chamber == Chamber::Senate
         })
         .count()
 }
@@ -296,12 +434,12 @@ pub fn context(
     task: &str,
     receipts: &[Receipt],
 ) -> PreparedContext {
-    let latest = current_results(receipts, artifact, task);
-    let previous = prerequisites(chamber, track)
-        .into_iter()
-        .filter_map(|key| latest.get(&key).cloned())
+    let state = SessionState::scan(receipts, artifact, task);
+    let previous = prerequisites_slice(chamber, track)
+        .iter()
+        .filter_map(|&key| state.get(key).cloned())
         .collect::<Vec<_>>();
-    let used = debate_rounds_used(receipts, artifact, task);
+    let used = state.debate_rounds_used;
     let guillotine_triggered = used >= track.max_debate_rounds() && track.max_debate_rounds() > 0;
     let hash = digest(
         &serde_json::to_string(&HashInput {
@@ -356,6 +494,7 @@ pub fn load_skills(names: &[String], roots: &[String]) -> Result<String, String>
 }
 
 fn check_common(
+    state: &SessionState<'_>,
     chamber: Chamber,
     track: Track,
     artifact_hash: &str,
@@ -366,20 +505,19 @@ fn check_common(
     max_words: usize,
     artifact: &str,
     task: &str,
-    receipts: &[Receipt],
 ) -> Result<(), String> {
-    if !required_chambers(track).contains(&chamber) {
+    if !required_chambers_slice(track).contains(&chamber) {
         return Err(format!(
             "La cámara {} no participa en el carril {}",
             chamber.as_str(),
             track.as_str()
         ));
     }
-    if artifact_hash != digest(artifact) {
+    if artifact_hash != state.artifact_hash {
         return Err("El hash del expediente no corresponde".into());
     }
-    let ctx = context(chamber, track, artifact, task, receipts);
-    if context_hash != ctx.hash {
+    let expected_hash = state.context_hash(chamber, track, artifact, task);
+    if context_hash != expected_hash {
         return Err("Respuesta para otra tarea o contexto anterior".into());
     }
     if summary.trim().is_empty() {
@@ -398,17 +536,14 @@ fn check_common(
 }
 
 fn check_prerequisites(
+    state: &SessionState<'_>,
     chamber: Chamber,
     track: Track,
-    artifact: &str,
-    task: &str,
-    receipts: &[Receipt],
 ) -> Result<(), String> {
-    let latest = current_results(receipts, artifact, task);
-    let guillotine = debate_rounds_used(receipts, artifact, task) >= track.max_debate_rounds()
-        && track.max_debate_rounds() > 0;
-    for prereq in prerequisites(chamber, track) {
-        let Some(receipt) = latest.get(&prereq) else {
+    let guillotine =
+        state.debate_rounds_used >= track.max_debate_rounds() && track.max_debate_rounds() > 0;
+    for &prereq in prerequisites_slice(chamber, track) {
+        let Some(receipt) = state.get(prereq) else {
             return Err(format!(
                 "Transición bloqueada: falta la cámara {} para este expediente",
                 prereq.as_str()
@@ -441,13 +576,14 @@ pub fn accept_lower_house(
     task: &str,
     receipts: &[Receipt],
 ) -> Result<Receipt, String> {
-    if let Some(senate) = current_results(receipts, artifact, task).get(&Chamber::Senate) {
+    let state = SessionState::scan(receipts, artifact, task);
+    if let Some(senate) = state.get(Chamber::Senate) {
         let max = track.max_debate_rounds();
-        if max > 0 && debate_rounds_used(receipts, artifact, task) >= max {
+        if max > 0 && state.debate_rounds_used >= max {
             let next = if senate.verdict == "BLOCKED" {
                 "close"
             } else {
-                status(receipts, track, artifact, task)
+                status_from_state(&state, track)
                     .pending
                     .first()
                     .map_or("promulgate", |chamber| chamber.as_str())
@@ -458,6 +594,7 @@ pub fn accept_lower_house(
         }
     }
     check_common(
+        &state,
         Chamber::LowerHouse,
         track,
         &draft.artifact_hash,
@@ -468,7 +605,6 @@ pub fn accept_lower_house(
         max_words,
         artifact,
         task,
-        receipts,
     )?;
     if draft.verdict == Verdict::PASS && draft.tasks.is_empty() {
         return Err("Cámara Baja debe proponer al menos una tarea para aprobar".into());
@@ -493,7 +629,7 @@ pub fn accept_lower_house(
         round: 1,
         positive_silence: false,
         guillotine_triggered: false,
-        task_hash: digest(task),
+        task_hash: state.task_hash,
         receipt_id: Uuid::new_v4().to_string(),
         used: None,
     })
@@ -501,32 +637,64 @@ pub fn accept_lower_house(
 
 /// Counts distinct workspace modules touched by `affected_paths` across tasks (`Plan 022` P22-01).
 pub fn count_distinct_modules(tasks: &[crate::baml_client::types::TaskProposal]) -> usize {
-    let mut modules = std::collections::BTreeSet::new();
+    let mut modules: Vec<(&str, Option<&str>)> = Vec::with_capacity(8);
+    let mut owned_fallback: Vec<String> = Vec::new();
     for task in tasks {
         if let Some(paths) = &task.affected_paths {
             for raw in paths {
-                let norm = raw.trim().replace('\\', "/");
-                let norm = norm.trim_start_matches("./").trim_start_matches('/');
-                if norm.is_empty() {
-                    continue;
-                }
-                let mut segs = norm.split('/');
-                let first = segs.next().unwrap_or("");
-                let key = match first {
-                    "crates" | "agents" => {
-                        if let Some(second) = segs.next() {
-                            format!("{first}/{second}")
-                        } else {
-                            first.to_string()
-                        }
+                let trimmed = raw.trim();
+                if !trimmed.contains('\\') {
+                    let norm = trimmed.trim_start_matches("./").trim_start_matches('/');
+                    if norm.is_empty() {
+                        continue;
                     }
-                    other => other.to_string(),
-                };
-                modules.insert(key);
+                    let mut segs = norm.split('/');
+                    let first = segs.next().unwrap_or("");
+                    let key = match first {
+                        "crates" | "agents" => (first, segs.next()),
+                        other => (other, None),
+                    };
+                    if !modules.contains(&key) {
+                        modules.push(key);
+                    }
+                } else {
+                    let norm_owned = trimmed.replace('\\', "/");
+                    let norm = norm_owned.trim_start_matches("./").trim_start_matches('/');
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    let mut segs = norm.split('/');
+                    let first = segs.next().unwrap_or("");
+                    let key = match first {
+                        "crates" | "agents" => {
+                            if let Some(second) = segs.next() {
+                                format!("{first}/{second}")
+                            } else {
+                                first.to_string()
+                            }
+                        }
+                        other => other.to_string(),
+                    };
+                    if !owned_fallback.contains(&key) {
+                        owned_fallback.push(key);
+                    }
+                }
             }
         }
     }
-    modules.len()
+    if owned_fallback.is_empty() {
+        return modules.len();
+    }
+    for (a, b) in modules {
+        let s = match b {
+            Some(sec) => format!("{a}/{sec}"),
+            None => a.to_string(),
+        };
+        if !owned_fallback.contains(&s) {
+            owned_fallback.push(s);
+        }
+    }
+    owned_fallback.len()
 }
 
 fn validate_objections(
@@ -577,7 +745,8 @@ pub fn accept_senate(
     task: &str,
     receipts: &[Receipt],
 ) -> Result<Receipt, String> {
-    let used = debate_rounds_used(receipts, artifact, task);
+    let state = SessionState::scan(receipts, artifact, task);
+    let used = state.debate_rounds_used;
     if used >= track.max_debate_rounds() {
         return Err(format!(
             "Guillotina activada: se agotó el máximo de {} rondas de debate para {}. Pasa a guard y president.",
@@ -586,6 +755,7 @@ pub fn accept_senate(
         ));
     }
     check_common(
+        &state,
         Chamber::Senate,
         track,
         &review.artifact_hash,
@@ -596,9 +766,8 @@ pub fn accept_senate(
         max_words,
         artifact,
         task,
-        receipts,
     )?;
-    check_prerequisites(Chamber::Senate, track, artifact, task, receipts)?;
+    check_prerequisites(&state, Chamber::Senate, track)?;
     let (max_score, has_veto) = validate_objections(&review.objections, &review.verdict)?;
 
     let positive_silence =
@@ -625,7 +794,7 @@ pub fn accept_senate(
         round: next_round,
         positive_silence,
         guillotine_triggered,
-        task_hash: digest(task),
+        task_hash: state.task_hash,
         receipt_id: Uuid::new_v4().to_string(),
         used: None,
     })
@@ -639,7 +808,9 @@ pub fn accept_budget(
     task: &str,
     receipts: &[Receipt],
 ) -> Result<Receipt, String> {
+    let state = SessionState::scan(receipts, artifact, task);
     check_common(
+        &state,
         Chamber::Budget,
         track,
         &review.artifact_hash,
@@ -650,9 +821,8 @@ pub fn accept_budget(
         max_words,
         artifact,
         task,
-        receipts,
     )?;
-    check_prerequisites(Chamber::Budget, track, artifact, task, receipts)?;
+    check_prerequisites(&state, Chamber::Budget, track)?;
     Ok(Receipt {
         chamber: Chamber::Budget,
         track,
@@ -665,7 +835,7 @@ pub fn accept_budget(
         round: 1,
         positive_silence: false,
         guillotine_triggered: false,
-        task_hash: digest(task),
+        task_hash: state.task_hash,
         receipt_id: Uuid::new_v4().to_string(),
         used: None,
     })
@@ -678,7 +848,8 @@ pub fn record_guard(
     receipts: &[Receipt],
     findings: &[String],
 ) -> Result<Receipt, String> {
-    check_prerequisites(Chamber::Guard, track, artifact, task, receipts)?;
+    let state = SessionState::scan(receipts, artifact, task);
+    check_prerequisites(&state, Chamber::Guard, track)?;
     let verdict = if findings.is_empty() {
         Verdict::PASS
     } else {
@@ -689,11 +860,12 @@ pub fn record_guard(
     } else {
         format!("Escaneo con {} hallazgos", findings.len())
     };
+    let context_hash = state.context_hash(Chamber::Guard, track, artifact, task);
     Ok(Receipt {
         chamber: Chamber::Guard,
         track,
-        context_hash: context(Chamber::Guard, track, artifact, task, receipts).hash,
-        artifact_hash: digest(artifact),
+        context_hash,
+        artifact_hash: state.artifact_hash,
         verdict: verdict.to_string(),
         summary,
         findings: findings.to_vec(),
@@ -701,7 +873,7 @@ pub fn record_guard(
         round: 1,
         positive_silence: false,
         guillotine_triggered: false,
-        task_hash: digest(task),
+        task_hash: state.task_hash,
         receipt_id: Uuid::new_v4().to_string(),
         used: None,
     })
@@ -763,7 +935,9 @@ pub fn accept_president(
     task: &str,
     receipts: &[Receipt],
 ) -> Result<Receipt, String> {
+    let state = SessionState::scan(receipts, artifact, task);
     check_common(
+        &state,
         Chamber::President,
         track,
         &decree.artifact_hash,
@@ -774,9 +948,8 @@ pub fn accept_president(
         max_words,
         artifact,
         task,
-        receipts,
     )?;
-    check_prerequisites(Chamber::President, track, artifact, task, receipts)?;
+    check_prerequisites(&state, Chamber::President, track)?;
     if decree.verdict == Verdict::PASS {
         if decree.plan_slug.trim().is_empty() || decree.plan_title.trim().is_empty() {
             return Err("El Decreto necesita plan_slug y plan_title para promulgar".into());
@@ -790,8 +963,8 @@ pub fn accept_president(
         validate_human_brief(decree.human_brief.as_ref(), track, decree.requires_adr)?;
         validate_options(decree.options.as_deref().unwrap_or_default())?;
     }
-    let guillotine = debate_rounds_used(receipts, artifact, task) >= track.max_debate_rounds()
-        && track.max_debate_rounds() > 0;
+    let guillotine =
+        state.debate_rounds_used >= track.max_debate_rounds() && track.max_debate_rounds() > 0;
     Ok(Receipt {
         chamber: Chamber::President,
         track,
@@ -804,7 +977,7 @@ pub fn accept_president(
         round: 1,
         positive_silence: false,
         guillotine_triggered: guillotine,
-        task_hash: digest(task),
+        task_hash: state.task_hash,
         receipt_id: Uuid::new_v4().to_string(),
         used: None,
     })
@@ -815,8 +988,8 @@ pub fn latest_decree(
     artifact: &str,
     task: &str,
 ) -> Result<PresidentialDecree, String> {
-    let latest = current_results(receipts, artifact, task);
-    let Some(receipt) = latest.get(&Chamber::President) else {
+    let state = SessionState::scan(receipts, artifact, task);
+    let Some(receipt) = state.get(Chamber::President) else {
         return Err("No hay un Decreto vigente de Presidencia para este expediente".into());
     };
     if receipt.verdict != "PASS" {
@@ -829,45 +1002,50 @@ pub fn latest_decree(
         .map_err(|error| format!("Decreto inválido en recibo: {error}"))
 }
 
-fn used_family(latest: &HashMap<Chamber, Receipt>, chamber: Chamber) -> Option<&str> {
-    let family = latest.get(&chamber)?.used.as_ref()?.family.as_str();
+fn used_family<'a>(state: &SessionState<'a>, chamber: Chamber) -> Option<&'a str> {
+    let family = state.get(chamber)?.used.as_ref()?.family.as_str();
     (family != UNKNOWN_MODEL).then_some(family)
 }
 
-pub fn status(receipts: &[Receipt], track: Track, artifact: &str, task: &str) -> Status {
-    let latest = current_results(receipts, artifact, task);
-    let used = debate_rounds_used(receipts, artifact, task);
+fn status_from_state(state: &SessionState<'_>, track: Track) -> Status {
+    let used = state.debate_rounds_used;
     let max_rounds = track.max_debate_rounds();
     let guillotine = used >= max_rounds && max_rounds > 0;
-    let positive_silence = latest
-        .get(&Chamber::Senate)
+    let positive_silence = state
+        .get(Chamber::Senate)
         .map(|receipt| receipt.positive_silence)
         .unwrap_or(false);
 
-    let pending = required_chambers(track)
-        .into_iter()
-        .filter(|chamber| match latest.get(chamber) {
+    let mut pending = Vec::with_capacity(5);
+    for &chamber in required_chambers_slice(track) {
+        let is_pending = match state.get(chamber) {
             Some(receipt) if receipt.verdict == "PASS" || receipt.positive_silence => false,
             Some(receipt)
                 if guillotine
-                    && *chamber == Chamber::Senate
+                    && chamber == Chamber::Senate
                     && receipt.verdict == "CHANGES_REQUESTED" =>
             {
                 false
             }
             _ => true,
-        })
-        .collect::<Vec<_>>();
+        };
+        if is_pending {
+            pending.push(chamber);
+        }
+    }
 
     let ready_for_promulgation = pending.is_empty();
     let mut warnings = Vec::new();
-    let senate = latest.get(&Chamber::Senate);
+    let senate = state.get(Chamber::Senate);
     if guillotine && senate.is_some_and(|receipt| receipt.verdict == "BLOCKED") {
         warnings.push(
             "El Senado bloqueó la propuesta y no quedan rondas: la única salida es close.".into(),
         );
     }
-    if let (Some(lower), Some(senate)) = (used_family(&latest, Chamber::LowerHouse), used_family(&latest, Chamber::Senate)) {
+    if let (Some(lower), Some(senate)) = (
+        used_family(state, Chamber::LowerHouse),
+        used_family(state, Chamber::Senate),
+    ) {
         if lower.eq_ignore_ascii_case(senate) {
             warnings.push(format!(
                 "lower_house y senate declararon la misma familia de modelos ({lower}): su acuerdo vale menos."
@@ -887,6 +1065,11 @@ pub fn status(receipts: &[Receipt], track: Track, artifact: &str, task: &str) ->
         warnings,
         pending,
     }
+}
+
+pub fn status(receipts: &[Receipt], track: Track, artifact: &str, task: &str) -> Status {
+    let state = SessionState::scan(receipts, artifact, task);
+    status_from_state(&state, track)
 }
 
 #[cfg(test)]

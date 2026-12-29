@@ -1,21 +1,42 @@
 //! Darwin speaks to agents, not to people: every type serializes to short keys,
 //! every failure is a stable code with a data payload, and nothing here calls an LLM.
+#![forbid(unsafe_code)]
 
+pub mod advworld;
+pub mod allocate;
 pub mod archive;
 pub mod budget;
+pub mod cave;
+pub mod challenger;
 pub mod fitness;
 pub mod gates;
 pub mod genome;
 pub mod genome_v2;
 pub mod guard;
+pub mod hierarchy;
 pub mod holdout;
+pub mod islands;
+pub mod lessons;
 pub mod mutate;
+pub mod perturb;
+pub mod ratchet;
 pub mod store;
 pub mod surrogate;
 pub mod trajectory;
 
 use serde::Serialize;
 use serde_json::Value;
+
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = vec![0u8; bytes.len() * 2];
+    for (dst, &b) in out.chunks_exact_mut(2).zip(bytes) {
+        dst[0] = HEX_LOWER[usize::from(b >> 4)];
+        dst[1] = HEX_LOWER[usize::from(b & 0x0f)];
+    }
+    String::from_utf8(out).expect("ascii hex")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Code {
@@ -63,10 +84,9 @@ pub struct Fault {
 
 impl Fault {
     pub fn new(code: Code, data: impl Into<Value>) -> Self {
-        Self {
-            code,
-            data: budget::redact_value(data.into()),
-        }
+        let mut data = data.into();
+        budget::redact_value_in_place(&mut data);
+        Self { code, data }
     }
 
     pub fn to_json(&self) -> Value {

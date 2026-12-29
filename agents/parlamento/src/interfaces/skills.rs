@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde_json::{json, Value};
 
 pub struct SkillResource {
@@ -94,6 +96,43 @@ pub const RESOURCES: &[SkillResource] = &[
         content: include_str!("../../assets/colosseum/templates/outcomes.md"),
     },
 ];
+
+pub fn resource_list_result_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        serde_json::to_string(&json!({ "resources": resource_definitions() }))
+            .unwrap_or_else(|_| "{\"resources\":[]}".to_string())
+    })
+}
+
+pub fn prompt_list_result_json() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        serde_json::to_string(&json!({ "prompts": prompt_definitions() }))
+            .unwrap_or_else(|_| "{\"prompts\":[]}".to_string())
+    })
+}
+
+pub fn read_resource_result_json(uri: &str) -> Result<&'static str, String> {
+    static CACHE: OnceLock<Vec<OnceLock<String>>> = OnceLock::new();
+    let idx = RESOURCES
+        .iter()
+        .position(|item| item.uri == uri)
+        .ok_or_else(|| format!("Recurso no encontrado: {uri}"))?;
+    let slots = CACHE.get_or_init(|| (0..RESOURCES.len()).map(|_| OnceLock::new()).collect());
+    let cached = slots[idx].get_or_init(|| {
+        let res = &RESOURCES[idx];
+        serde_json::to_string(&json!({
+            "contents": [{
+                "uri": res.uri,
+                "mimeType": res.mime_type,
+                "text": res.content
+            }]
+        }))
+        .unwrap_or_else(|_| "{\"contents\":[]}".to_string())
+    });
+    Ok(cached.as_str())
+}
 
 pub fn resource_definitions() -> Value {
     let items: Vec<Value> = RESOURCES

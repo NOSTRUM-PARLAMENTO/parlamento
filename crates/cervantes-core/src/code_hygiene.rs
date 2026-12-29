@@ -47,14 +47,47 @@ const SLOP_PREFIXES: &[&str] = &[
     "esta función ",
 ];
 
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first_lo = nb[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first_lo || b == first_hi)
+            && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// O(n) lexical scan of Rust/JS/TS source code for:
 /// - Rule 21 (`P18-03`): narrative/slop comments (while preserving `SAFETY:`/`INVARIANT:`/`WHY:`/`ABI:`/`OS:`).
 /// - Rule 22 (`P22-03`): `unsafe` block or `unsafe fn` without a preceding `// SAFETY:` or `// INVARIANT:` comment.
 pub fn lint_code_comments(file: &str, source: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
+    let mut has_preceding_safety = false;
 
-    for (idx, raw_line) in lines.iter().enumerate() {
+    for (idx, raw_line) in source.lines().enumerate() {
         let trimmed = raw_line.trim();
         let line_no = idx + 1;
 
@@ -62,29 +95,37 @@ pub fn lint_code_comments(file: &str, source: &str) -> Vec<Finding> {
         if let Some(comment) = trimmed.strip_prefix("//") {
             if !comment.starts_with('/') && !comment.starts_with('!') {
                 let body = comment.trim();
-                let upper = body.to_ascii_uppercase();
-                let is_invariant = INVARIANT_MARKERS.iter().any(|m| upper.starts_with(m));
-                if !is_invariant {
-                    let lower = body.to_ascii_lowercase();
-                    if SLOP_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-                        findings.push(Finding {
-                            severity: Severity::Warning,
-                            file: file.to_string(),
-                            line: line_no,
-                            rule: 21,
-                            excerpt: trimmed.to_string(),
-                            reason: "Comentario narrativo/slop que repite lo que ya expresa el código.".into(),
-                            suggestion: "Elimina el comentario o documenta una invariante no tipable (`// INVARIANT:` / `// WHY:` / `// SAFETY:`).".into(),
-                        });
-                    }
+                let is_invariant = INVARIANT_MARKERS
+                    .iter()
+                    .any(|m| starts_with_ascii_ci(body, m));
+                if !is_invariant
+                    && SLOP_PREFIXES
+                        .iter()
+                        .any(|p| starts_with_ascii_ci(body, p))
+                {
+                    findings.push(Finding {
+                        severity: Severity::Warning,
+                        file: file.to_string(),
+                        line: line_no,
+                        rule: 21,
+                        excerpt: trimmed.to_string(),
+                        reason: "Comentario narrativo/slop que repite lo que ya expresa el código.".into(),
+                        suggestion: "Elimina el comentario o documenta una invariante no tipable (`// INVARIANT:` / `// WHY:` / `// SAFETY:`).".into(),
+                    });
                 }
             }
+            let after_slashes = comment.trim_start_matches('/').trim();
+            if starts_with_ascii_ci(after_slashes, "SAFETY:")
+                || starts_with_ascii_ci(after_slashes, "INVARIANT:")
+            {
+                has_preceding_safety = true;
+            }
+            continue;
         }
 
         // 2. Check `unsafe {` or `unsafe fn` (excluding comments/strings heuristically).
-        if !trimmed.starts_with("//") && is_unsafe_declaration(trimmed) {
-            let has_safety = has_preceding_safety_comment(&lines, idx);
-            if !has_safety {
+        if is_unsafe_declaration(trimmed) {
+            if !has_preceding_safety {
                 findings.push(Finding {
                     severity: Severity::Error,
                     file: file.to_string(),
@@ -95,7 +136,14 @@ pub fn lint_code_comments(file: &str, source: &str) -> Vec<Finding> {
                     suggestion: "Añade `// SAFETY: <invariante>` o `// INVARIANT: <contrato>` justo encima de `unsafe`.".into(),
                 });
             }
+            has_preceding_safety = false;
+            continue;
         }
+
+        if trimmed.is_empty() || trimmed.starts_with("#[") {
+            continue;
+        }
+        has_preceding_safety = false;
     }
     findings
 }
@@ -106,7 +154,7 @@ fn is_unsafe_declaration(trimmed: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim();
-    if stripped.contains('"') {
+    if stripped.as_bytes().contains(&b'"') {
         return false;
     }
     stripped.starts_with("unsafe {")
@@ -116,26 +164,6 @@ fn is_unsafe_declaration(trimmed: &str) -> bool {
         || stripped.starts_with("unsafe extern ")
         || stripped.starts_with("pub unsafe extern ")
         || stripped.contains("= unsafe {")
-}
-
-fn has_preceding_safety_comment(lines: &[&str], idx: usize) -> bool {
-    let mut cursor = idx;
-    while cursor > 0 {
-        cursor -= 1;
-        let prev = lines[cursor].trim();
-        if prev.is_empty() || prev.starts_with("#[") {
-            continue;
-        }
-        if let Some(comment) = prev.strip_prefix("//") {
-            let upper = comment.trim_start_matches('/').trim().to_ascii_uppercase();
-            if upper.starts_with("SAFETY:") || upper.starts_with("INVARIANT:") {
-                return true;
-            }
-            continue;
-        }
-        break;
-    }
-    false
 }
 
 /// O(n) scan of Markdown links `[label](relative/path)` for dead local file references (`P22-03`, Rule 23).
@@ -200,6 +228,16 @@ pub fn lint_glossary(file: &str, text: &str, glossary: &Glossary) -> Vec<Finding
     if glossary.forbidden.is_empty() {
         return Vec::new();
     }
+    let entries: Vec<(&str, &str, String)> = glossary
+        .forbidden
+        .iter()
+        .filter(|(term, _)| !term.is_empty())
+        .map(|(term, pref)| (term.as_str(), pref.as_str(), term.to_ascii_lowercase()))
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
     let mut findings = Vec::new();
     let mut in_fence = false;
     for (idx, line) in text.lines().enumerate() {
@@ -210,18 +248,24 @@ pub fn lint_glossary(file: &str, text: &str, glossary: &Glossary) -> Vec<Finding
         if in_fence {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        for (term, preferred) in &glossary.forbidden {
-            let needle = term.to_ascii_lowercase();
-            if !needle.is_empty() && lower.contains(&needle) {
+        for &(term, preferred, ref needle) in &entries {
+            if contains_ascii_ci(line, needle) {
+                let mut reason = String::with_capacity(28 + term.len());
+                reason.push_str("Término fuera de glosario `");
+                reason.push_str(term);
+                reason.push_str("`.");
+                let mut suggestion = String::with_capacity(28 + preferred.len());
+                suggestion.push_str("Usa el término canónico `");
+                suggestion.push_str(preferred);
+                suggestion.push_str("`.");
                 findings.push(Finding {
                     severity: Severity::Warning,
                     file: file.to_string(),
                     line: idx + 1,
                     rule: 24,
-                    excerpt: term.clone(),
-                    reason: format!("Término fuera de glosario `{term}`."),
-                    suggestion: format!("Usa el término canónico `{preferred}`."),
+                    excerpt: term.to_string(),
+                    reason,
+                    suggestion,
                 });
             }
         }

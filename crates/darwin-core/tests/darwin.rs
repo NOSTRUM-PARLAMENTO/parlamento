@@ -43,6 +43,12 @@ fn run(h: &str, case: &str, tok: u64, ok: bool, gf: u32) -> Run {
         seat: None,
         judge_model: None,
         judge_family: None,
+        rep: 0,
+        seed: None,
+        runtime_hash: None,
+        run_id: None,
+        confidence: None,
+        repo: None,
     }
 }
 
@@ -344,4 +350,65 @@ fn p2_01_check_failure_or_stale_rules_marks_ineligible_and_preserves_hashes() {
     assert_eq!(decoded.rules_source_hash.as_deref(), Some("rsh-1"));
     assert_eq!(decoded.wasm_hash.as_deref(), Some("wh-1"));
     assert_eq!(decoded.cf, 0);
+}
+
+#[test]
+fn charge_rejects_wrapping_token_sums_from_the_client() {
+    // Regresión xlang: con `.sum()` en release, u64::MAX + 2 daba 1 y saltaba CEILING.
+    let mut a = run("a", "c1", u64::MAX, true, 0);
+    let mut b = run("a", "c2", 2, true, 0);
+    a.m = Mode::Behavioral;
+    b.m = Mode::Behavioral;
+    assert_eq!(budget::charge(&[a, b]).unwrap_err().code, Code::Budget);
+}
+
+#[test]
+fn widen_rejects_wrapping_token_products_from_the_client() {
+    // Regresión xlang: k * tok_per_run desbordaba en release y podía quedar bajo CEILING.
+    let good = seed("a", &[true; 5]);
+    let tok = u64::MAX / 2 + 1; // 2 * tok desborda a 0 sin saturar
+    assert_eq!(budget::widen("a", &good, 2, tok, true).unwrap_err().code, Code::Budget);
+}
+
+#[test]
+fn budget_arithmetic_matches_exact_u128_reference_on_extreme_inputs() {
+    // Referencia sin desbordamiento posible: el presupuesto decide igual que con enteros exactos.
+    use budget::{CEILING, MAX_K, MAX_N, MIN_PROFILE_TOKENS};
+    let edges = [0u64, 1, 2, 3, 5, 3_667, 3_668, CEILING, u64::MAX / 3, u64::MAX / 2 + 1, u64::MAX];
+    let sizes = [0usize, 1, 2, 3, 4, 5, 6, usize::MAX / 2 + 1, usize::MAX];
+    let good = seed("a", &[true; 5]);
+    for &n in &sizes {
+        for &k in &sizes {
+            for &tok in &edges {
+                let exact = (n as u128)
+                    .checked_mul(k as u128)
+                    .and_then(|nk| nk.checked_mul(u128::from(tok.max(MIN_PROFILE_TOKENS))));
+                let within = exact.is_some_and(|e| e <= u128::from(CEILING));
+                let ok = n > 0 && k > 0 && n <= MAX_N && k <= MAX_K && within;
+                let got = budget::plan(Mode::Behavioral, n, k, tok, true);
+                assert_eq!(got.is_ok(), ok, "plan n={n} k={k} tok={tok}");
+                if let Ok(plan) = got {
+                    assert_eq!(Some(u128::from(plan.tok)), exact);
+                }
+            }
+        }
+    }
+    for &k in &sizes {
+        for &tok in &edges {
+            let exact = k as u128 * u128::from(tok.max(MIN_PROFILE_TOKENS));
+            let got = budget::widen("a", &good, k, tok, true);
+            assert_eq!(got.is_ok(), exact <= u128::from(CEILING), "widen k={k} tok={tok}");
+        }
+    }
+    for &a in &edges {
+        for &b in &edges {
+            let mut x = run("a", "c1", a, true, 0);
+            let mut y = run("a", "c2", b, true, 0);
+            x.m = Mode::Behavioral;
+            y.m = Mode::Behavioral;
+            let exact = u128::from(a) + u128::from(b);
+            let got = budget::charge(&[x, y]);
+            assert_eq!(got.is_ok(), exact <= u128::from(CEILING), "charge {a}+{b}");
+        }
+    }
 }

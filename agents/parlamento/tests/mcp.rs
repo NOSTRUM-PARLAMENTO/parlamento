@@ -466,6 +466,41 @@ fn options_menu_is_shown_in_dry_run_and_the_human_pick_is_required_and_recorded(
     let _ = fs::remove_dir_all(&runs);
 }
 
+/// Regression: an option without `recommended` was silently dropped by the BAML parse, so a
+/// 2-option decree failed with a misleading `E_CHOICE: ... trae 1`. Omitted now means `false`.
+#[test]
+fn option_without_recommended_is_kept_not_dropped() {
+    let (project, runs, dir) = fast_track_ready_for_president("options-omitted");
+    let menu = json!([
+        { "id": "A", "label": "Fusionar ahora.", "tradeoff": "Rápido, sin ensayo.", "recommended": true },
+        { "id": "B", "label": "Ensayar antes.", "tradeoff": "Seguro, más lento." }
+    ]);
+    let (err, st) = decree_with(&dir, menu);
+    assert!(!err, "{st}");
+
+    let (err, preview) = call_tool(
+        "parlamento_promulgate",
+        json!({ "session_dir": dir, "date": "2026-12-23", "dry_run": true }),
+    );
+    assert!(!err, "{preview}");
+    let options = preview["options"].as_array().expect("options menu");
+    assert_eq!(options.len(), 2, "{preview}");
+    assert_eq!(options[1]["id"], "B");
+    assert_ne!(options[1]["recommended"], json!(true));
+
+    let (err, done) = call_tool(
+        "parlamento_promulgate",
+        json!({ "session_dir": dir, "date": "2026-12-23", "chosen_option": "B" }),
+    );
+    assert!(!err, "{done}");
+    let plan = fs::read_to_string(project.join("docs/plans/001-formato-logs.md")).unwrap();
+    assert!(plan.contains("- **A** (descartada, recomendada): Fusionar ahora."), "{plan}");
+    assert!(plan.contains("- **B** (elegida): Ensayar antes."), "{plan}");
+
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&runs);
+}
+
 #[test]
 fn mcp_reports_tool_errors_cleanly() {
     let (err, msg) = call_tool("herramienta_inexistente", json!({}));
@@ -662,4 +697,23 @@ fn mcp_exposes_skill_resources_and_prompts() {
     }))
     .expect("prompts/get error responde");
     assert_eq!(prompt_missing_arg["error"]["code"], -32602);
+}
+
+#[test]
+fn missing_params_and_arguments_behave_like_empty_objects() {
+    for (method, name) in [("tools/call", "parlamento_status"), ("prompts/get", "parlamento_session")] {
+        let omitted = handle_message(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": method, "params": { "name": name }
+        }));
+        let empty = handle_message(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": method,
+            "params": { "name": name, "arguments": {} }
+        }));
+        assert_eq!(omitted, empty, "{method} sin `arguments` debe equivaler a `{{}}`");
+    }
+    let omitted = handle_message(&json!({ "jsonrpc": "2.0", "id": 8, "method": "initialize" }));
+    let empty = handle_message(&json!({
+        "jsonrpc": "2.0", "id": 8, "method": "initialize", "params": {}
+    }));
+    assert_eq!(omitted, empty);
 }

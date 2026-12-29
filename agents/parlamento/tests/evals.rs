@@ -139,6 +139,7 @@ fn captures_session_metrics_and_writes_anonymized_jsonl() {
         options: Vec::new(),
         chosen_option: None,
         receipt: None,
+        publish_with: None,
     };
     assert_eq!(promulgated_kinds(&report), vec![PromulgatedKind::Plan]);
 

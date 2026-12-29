@@ -349,13 +349,19 @@ fn c13_previous_results_appear_once() {
 }
 
 #[test]
-fn c16_deletion_test_only_in_tech_committee() {
+fn c16_deletion_test_in_tech_committee_and_plenary() {
     let lab = Lab::new();
     for (committee, expected) in [("tech", true), ("ui", false)] {
         let session = lab.session(json!({ "committee": committee }));
         let request = prepare(&session, "senate")["request"].to_string();
         assert_eq!(request.contains("Deletion Test"), expected, "{committee}");
     }
+    let plenary = lab.session(json!({ "track": "plenary_colosseum" }));
+    let plenary_request = prepare(&plenary, "senate")["request"].to_string();
+    assert!(
+        plenary_request.contains("Deletion Test"),
+        "PLENARY_COLOSSEUM senate prompt must include Deletion Test"
+    );
 }
 
 fn decree_body(session: &str, slug: &str) -> Value {

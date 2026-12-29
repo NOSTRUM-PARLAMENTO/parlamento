@@ -2,18 +2,142 @@
 //! Zero GPU, zero Python runtime, zero external ML crates, `< 50 ms` inference in pure Rust.
 //! Full GBDT and Bayesian Optimization are deferred until `>= 200` real `Mode::Behavioral` runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::archive::MapElitesArchive;
 use crate::budget::{contains_api_key_pattern, Mode};
 use crate::fitness::{sanitize_unit, Fitness, Run};
 use crate::gates::require_plan14_gate;
 use crate::genome_v2::{AgentGenome, MIN_EPSILON};
-use crate::mutate::{Rng, Variant};
+use crate::mutate::{Op, Rng, Variant};
+
+/// Canonical operator label shared by training rows and serving candidates (`flip`/`swap`/`cross`).
+pub fn op_tag(op: &Op) -> &'static str {
+    match op {
+        Op::Flip { .. } => "flip",
+        Op::Swap { .. } => "swap",
+        Op::Cross { .. } => "cross",
+    }
+}
 use crate::store::{Fossil, GuardReject};
 use crate::{Code, Fault, Res};
+
+/// Unified feature dimension shared across `FeatureRow::to_vec`, `Surrogate`, `ContextualBandit`,
+/// `LinearStumpBaseline`, `propose_guided`, and `genome_features` (`Plan 037` L0-04).
+pub const FEATURE_DIM: usize = 8;
+
+/// Read-only generational cultural signals aggregated exclusively from Dev history (`Plan 037` L1-01):
+/// operator death rates, ancestor (`parent_id`) death rates, ancestor MAP-Elites cells, and
+/// optional compact lessons (`ADR-0021` / `lessons.rs`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CulturalSignals {
+    pub op_death_rate: BTreeMap<String, f64>,
+    pub ancestor_death_rate: BTreeMap<String, f64>,
+    pub ancestor_cell: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub lessons: Vec<String>,
+}
+
+impl CulturalSignals {
+    /// Pre-execution prior death rate for a candidate `(operator, parent_id)` in `[0.0, 1.0]`.
+    pub fn prior_death_rate(&self, operator: &str, parent_id: Option<&str>) -> f64 {
+        let op_rate = self.op_death_rate.get(operator).copied();
+        let parent_rate = parent_id.and_then(|p| self.ancestor_death_rate.get(p).copied());
+        match (op_rate, parent_rate) {
+            (Some(a), Some(b)) => sanitize_unit(0.5 * (a + b)),
+            (Some(a), None) => sanitize_unit(a),
+            (None, Some(b)) => sanitize_unit(b),
+            (None, None) => 0.0,
+        }
+    }
+}
+
+/// Aggregates read-only cultural inheritance signals from Dev-only history (`Plan 037` L1-01).
+/// Never reads any variant whose runs touch `sealed_cases`.
+pub fn extract_cultural_signals(
+    living: &[Variant],
+    fossils: &[Fossil],
+    rejects: &[GuardReject],
+    archive: &MapElitesArchive,
+    sealed_cases: &BTreeSet<String>,
+    runs: &[Run],
+    lessons: Vec<String>,
+) -> CulturalSignals {
+    let sealed_hashes: BTreeSet<&str> = runs
+        .iter()
+        .filter(|r| sealed_cases.contains(&r.case))
+        .map(|r| r.h.as_str())
+        .collect();
+
+    let mut op_total: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut op_dead: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut parent_total: BTreeMap<String, u32> = BTreeMap::new();
+    let mut parent_dead: BTreeMap<String, u32> = BTreeMap::new();
+
+    for v in living {
+        if sealed_hashes.contains(v.h.as_str()) {
+            continue;
+        }
+        let op = v.o.first().map(op_tag).unwrap_or("genesis");
+        *op_total.entry(op).or_insert(0) += 1;
+        if let Some(p) = v.p.first() {
+            *parent_total.entry(p.clone()).or_insert(0) += 1;
+        }
+    }
+    for f in fossils {
+        if sealed_hashes.contains(f.v.h.as_str()) {
+            continue;
+        }
+        let op = f.v.o.first().map(op_tag).unwrap_or("genesis");
+        *op_total.entry(op).or_insert(0) += 1;
+        *op_dead.entry(op).or_insert(0) += 1;
+        if let Some(p) = f.v.p.first() {
+            *parent_total.entry(p.clone()).or_insert(0) += 1;
+            *parent_dead.entry(p.clone()).or_insert(0) += 1;
+        }
+    }
+    for rej in rejects {
+        if sealed_hashes.contains(rej.h.as_str()) {
+            continue;
+        }
+        if let Some(p) = &rej.parent_id {
+            *parent_total.entry(p.clone()).or_insert(0) += 1;
+            *parent_dead.entry(p.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let op_death_rate = op_total
+        .into_iter()
+        .map(|(k, tot)| {
+            let dead = op_dead.get(k).copied().unwrap_or(0);
+            (k.to_string(), sanitize_unit(dead as f64 / tot.max(1) as f64))
+        })
+        .collect();
+    let ancestor_death_rate = parent_total
+        .into_iter()
+        .map(|(k, tot)| {
+            let dead = parent_dead.get(&k).copied().unwrap_or(0);
+            (k, sanitize_unit(dead as f64 / tot.max(1) as f64))
+        })
+        .collect();
+    let mut ancestor_cell = BTreeMap::new();
+    for e in archive.replay.values().chain(archive.behavioral.values()) {
+        if !sealed_hashes.contains(e.h.as_str()) {
+            ancestor_cell.insert(e.h.clone(), e.cell);
+        }
+    }
+
+    CulturalSignals {
+        op_death_rate,
+        ancestor_death_rate,
+        ancestor_cell,
+        lessons,
+    }
+}
 
 /// Deterministic tabular feature row extracted from `lineage.jsonl`, `runs.jsonl`, and `fossils.jsonl` (`D14-01`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,11 +163,18 @@ pub struct FeatureRow {
     pub guard_reject_count: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reject_by_reason: BTreeMap<String, u32>,
+    /// Pre-execution historical death rate from cultural inheritance (`Plan 037` L0-04 / L1-01).
+    #[serde(default)]
+    pub prior_death_rate: f64,
+    /// Optional repository hash for repo-grouped out-of-fold CV (`Plan 037` L1-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_hash: Option<String>,
 }
 
 impl FeatureRow {
-    /// Fixed-length numeric feature vector consumed by pure-Rust surrogates (`D14-02`).
-    pub fn to_vec(&self) -> [f64; 6] {
+    /// Fixed-length numeric feature vector consumed by pure-Rust surrogates (`D14-02`, `L0-04`).
+    /// Uses only pre-execution signals so train and serve (`genome_features_with_context`) match column-for-column.
+    pub fn to_vec(&self) -> [f64; FEATURE_DIM] {
         let op_code = match self.operator.as_str() {
             "flip" => 0.25,
             "swap" => 0.50,
@@ -58,6 +189,8 @@ impl FeatureRow {
             (self.parent_count as f64 / 2.0).min(1.0),
             sanitize_unit(self.seat_diversity),
             (self.active_defaults as f64 / 12.0).min(1.0),
+            sanitize_unit(self.risk_hint),
+            sanitize_unit(self.prior_death_rate),
         ]
     }
 }
@@ -111,8 +244,9 @@ pub fn export_features_with_rejects(
                 let op = var
                     .o
                     .first()
-                    .map(|op| format!("{op:?}").to_ascii_lowercase())
-                    .unwrap_or_else(|| "genesis".to_string());
+                    .map(op_tag)
+                    .unwrap_or("genesis")
+                    .to_string();
                 (var.g, op, var.p.len(), diversity, defaults)
             } else {
                 (0, "unknown".to_string(), 0, 0.0, 0)
@@ -143,6 +277,8 @@ pub fn export_features_with_rejects(
             tok: run.tok,
             guard_reject_count,
             reject_by_reason,
+            prior_death_rate: 0.0,
+            source_repo_hash: None,
         };
         let line = serde_json::to_string(&row).map_err(|e| Fault::new(Code::Io, e.to_string()))?;
         if parlamento_guard::contains_secret_content(&line)
@@ -168,30 +304,144 @@ pub struct Prediction {
     pub acquisition: f64,
 }
 
-/// Lightweight CPU surrogate contract (`Plan 014` D14-02, Senate T14 amendment).
+/// FNV-1a hasher for short group/operator keys in CV interning.
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FnvMap<'a> = HashMap<&'a str, u32, BuildHasherDefault<FnvHasher>>;
+
+/// Interns string keys and maps each to its lexicographical rank (identical to `BTreeSet<String>` order).
+fn intern_ranked<'a>(keys: impl Iterator<Item = &'a str>, n: usize) -> (Vec<u32>, usize) {
+    let mut map: FnvMap<'a> = FnvMap::default();
+    let mut names: Vec<&'a str> = Vec::new();
+    let mut ids = Vec::with_capacity(n);
+    for k in keys {
+        let next = names.len() as u32;
+        let id = *map.entry(k).or_insert_with(|| {
+            names.push(k);
+            next
+        });
+        ids.push(id);
+    }
+    let mut order: Vec<u32> = (0..names.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| names[a as usize].cmp(names[b as usize]));
+    let mut rank = vec![0u32; names.len()];
+    for (r, &id) in order.iter().enumerate() {
+        rank[id as usize] = r as u32;
+    }
+    for id in &mut ids {
+        *id = rank[*id as usize];
+    }
+    (ids, names.len())
+}
+
+#[inline(always)]
+fn row_y_score(r: &FeatureRow) -> f64 {
+    if r.el {
+        0.6 * r.a + 0.25 * r.cov + 0.15 * r.w
+    } else {
+        0.0
+    }
+}
+
+struct PreparedRows {
+    xs: Vec<[f64; FEATURE_DIM]>,
+    ys: Vec<f64>,
+    el: Vec<bool>,
+    tok: Vec<u64>,
+}
+
+impl PreparedRows {
+    fn new(rows: &[FeatureRow]) -> Self {
+        let n = rows.len();
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        let mut el = Vec::with_capacity(n);
+        let mut tok = Vec::with_capacity(n);
+        for r in rows {
+            xs.push(r.to_vec());
+            ys.push(row_y_score(r));
+            el.push(r.el);
+            tok.push(r.tok);
+        }
+        Self { xs, ys, el, tok }
+    }
+}
+
+/// Lightweight CPU surrogate contract (`Plan 014` D14-02, Senate T14 amendment, `Plan 037` L0-04).
 pub trait Surrogate {
     fn name(&self) -> &'static str;
     fn fit(&mut self, rows: &[FeatureRow]);
-    fn predict(&self, features: &[f64; 6]) -> Prediction;
+    fn predict(&self, features: &[f64; FEATURE_DIM]) -> Prediction;
+
+    /// Internal fast path used by `group_kfold_cv*` to avoid cloning `FeatureRow` per fold.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn fit_masked(
+        &mut self,
+        rows: &[FeatureRow],
+        xs: &[[f64; FEATURE_DIM]],
+        _ys: &[f64],
+        _el: &[bool],
+        _tok: &[u64],
+        fold_of: &[u32],
+        skip_fold: u32,
+        override_prior: bool,
+    ) {
+        let mut train = Vec::with_capacity(rows.len());
+        for ((r, x), &fl) in rows.iter().zip(xs).zip(fold_of) {
+            if fl != skip_fold {
+                let mut cloned = r.clone();
+                if override_prior {
+                    cloned.prior_death_rate = x[7];
+                }
+                train.push(cloned);
+            }
+        }
+        self.fit(&train);
+    }
 }
 
-/// Contextual Bandit (diagonal LinUCB) surrogate in pure Rust (`D14-02`).
+/// Contextual Bandit (diagonal LinUCB) surrogate in pure Rust (`D14-02`, `L0-04`).
+/// Stateless in-memory refit from Dev history — zero persisted weights in `store.rs`.
 #[derive(Debug, Clone)]
 pub struct ContextualBandit {
     alpha: f64,
-    weights_score: [f64; 6],
-    weights_el: [f64; 6],
-    diag_prec: [f64; 6],
+    weights_score: [f64; FEATURE_DIM],
+    weights_el: [f64; FEATURE_DIM],
+    diag_prec: [f64; FEATURE_DIM],
     mean_tok: f64,
 }
 
 impl ContextualBandit {
     pub fn new(alpha: f64) -> Self {
+        let mut weights_score = [0.0; FEATURE_DIM];
+        let mut weights_el = [0.0; FEATURE_DIM];
+        weights_score[0] = 0.5;
+        weights_el[0] = 0.5;
         Self {
             alpha: alpha.max(0.05),
-            weights_score: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
-            weights_el: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
-            diag_prec: [1.0; 6],
+            weights_score,
+            weights_el,
+            diag_prec: [1.0; FEATURE_DIM],
             mean_tok: 3_668.0,
         }
     }
@@ -200,6 +450,50 @@ impl ContextualBandit {
 impl Default for ContextualBandit {
     fn default() -> Self {
         Self::new(0.35)
+    }
+}
+
+impl ContextualBandit {
+    /// Diagonal LinUCB accumulation over prepared columns; `MASKED` skips rows of `skip_fold`.
+    fn fit_soa<const MASKED: bool>(
+        &mut self,
+        xs: &[[f64; FEATURE_DIM]],
+        ys: &[f64],
+        el: &[bool],
+        tok: &[u64],
+        fold_of: &[u32],
+        skip_fold: u32,
+    ) {
+        if xs.is_empty() {
+            return;
+        }
+        let mut a_diag = [1.0f64; FEATURE_DIM];
+        let mut b_score = [0.0f64; FEATURE_DIM];
+        let mut b_el = [0.0f64; FEATURE_DIM];
+        let mut tok_sum = 0.0f64;
+        let mut n = 0usize;
+        for (i_row, (((&x, &y_s), &is_el), &t)) in xs.iter().zip(ys).zip(el).zip(tok).enumerate() {
+            if MASKED && fold_of[i_row] == skip_fold {
+                continue;
+            }
+            n += 1;
+            let y_el = if is_el { 1.0 } else { 0.0 };
+            tok_sum += t as f64;
+            for i in 0..FEATURE_DIM {
+                a_diag[i] += x[i] * x[i];
+                b_score[i] += x[i] * y_s;
+                b_el[i] += x[i] * y_el;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        for i in 0..FEATURE_DIM {
+            self.diag_prec[i] = 1.0 / a_diag[i];
+            self.weights_score[i] = b_score[i] / a_diag[i];
+            self.weights_el[i] = b_el[i] / a_diag[i];
+        }
+        self.mean_tok = tok_sum / n as f64;
     }
 }
 
@@ -212,38 +506,29 @@ impl Surrogate for ContextualBandit {
         if rows.is_empty() {
             return;
         }
-        let mut a_diag = [1.0f64; 6];
-        let mut b_score = [0.0f64; 6];
-        let mut b_el = [0.0f64; 6];
-        let mut tok_sum = 0.0f64;
-        for row in rows {
-            let x = row.to_vec();
-            let y_el = if row.el { 1.0 } else { 0.0 };
-            let y_score = if row.el {
-                0.6 * row.a + 0.25 * row.cov + 0.15 * row.w
-            } else {
-                0.0
-            };
-            tok_sum += row.tok as f64;
-            for i in 0..6 {
-                a_diag[i] += x[i] * x[i];
-                b_score[i] += x[i] * y_score;
-                b_el[i] += x[i] * y_el;
-            }
-        }
-        for i in 0..6 {
-            self.diag_prec[i] = 1.0 / a_diag[i];
-            self.weights_score[i] = b_score[i] / a_diag[i];
-            self.weights_el[i] = b_el[i] / a_diag[i];
-        }
-        self.mean_tok = tok_sum / rows.len() as f64;
+        let p = PreparedRows::new(rows);
+        self.fit_soa::<false>(&p.xs, &p.ys, &p.el, &p.tok, &[], u32::MAX);
     }
 
-    fn predict(&self, x: &[f64; 6]) -> Prediction {
+    fn fit_masked(
+        &mut self,
+        _rows: &[FeatureRow],
+        xs: &[[f64; FEATURE_DIM]],
+        ys: &[f64],
+        el: &[bool],
+        tok: &[u64],
+        fold_of: &[u32],
+        skip_fold: u32,
+        _override_prior: bool,
+    ) {
+        self.fit_soa::<true>(xs, ys, el, tok, fold_of, skip_fold);
+    }
+
+    fn predict(&self, x: &[f64; FEATURE_DIM]) -> Prediction {
         let mut raw_score = 0.0;
         let mut raw_el = 0.0;
         let mut var = 0.0;
-        for i in 0..6 {
+        for i in 0..FEATURE_DIM {
             raw_score += self.weights_score[i] * x[i];
             raw_el += self.weights_el[i] * x[i];
             var += x[i] * x[i] * self.diag_prec[i];
@@ -286,6 +571,110 @@ impl Default for LinearStumpBaseline {
     }
 }
 
+const STUMP_THR: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Per-threshold accumulators laid out `[threshold][feature]` with the full `FEATURE_DIM` width, so
+/// each row fills whole SIMD vectors without a scalar tail. Column 0 (the bias) is accumulated but
+/// never selected. `el` counts are integers: summing `0.0`/`1.0` in `f64` is exact below `2^53`, so
+/// `u32` counts give bit-identical means.
+type StumpGrid<T> = [[T; FEATURE_DIM]; 3];
+
+impl LinearStumpBaseline {
+    fn fit_soa<const MASKED: bool>(
+        &mut self,
+        xs: &[[f64; FEATURE_DIM]],
+        ys: &[f64],
+        el: &[bool],
+        tok: &[u64],
+        fold_of: &[u32],
+        skip_fold: u32,
+    ) {
+        if xs.is_empty() {
+            return;
+        }
+        let mut tok_sum = -0.0f64;
+        let mut lo_s: StumpGrid<f64> = [[0.0; FEATURE_DIM]; 3];
+        let mut hi_s: StumpGrid<f64> = [[0.0; FEATURE_DIM]; 3];
+        let mut lo_n: StumpGrid<u32> = [[0; FEATURE_DIM]; 3];
+        let mut lo_el: StumpGrid<u32> = [[0; FEATURE_DIM]; 3];
+        let mut total_el = 0u32;
+        let mut n = 0usize;
+        for (i_row, (((x, &y_s), &is_el), &t)) in xs.iter().zip(ys).zip(el).zip(tok).enumerate() {
+            if MASKED && fold_of[i_row] == skip_fold {
+                continue;
+            }
+            n += 1;
+            tok_sum += t as f64;
+            let el_u = u32::from(is_el);
+            total_el += el_u;
+            for (ti, &thr) in STUMP_THR.iter().enumerate() {
+                for f in 0..FEATURE_DIM {
+                    let lo = x[f] < thr;
+                    lo_s[ti][f] += if lo { y_s } else { 0.0 };
+                    hi_s[ti][f] += if lo { 0.0 } else { y_s };
+                    let lo_u = u32::from(lo);
+                    lo_n[ti][f] += lo_u;
+                    lo_el[ti][f] += lo_u & el_u;
+                }
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        self.mean_tok = tok_sum / n as f64;
+        let mut lo_ms: StumpGrid<f64> = [[0.5; FEATURE_DIM]; 3];
+        let mut hi_ms: StumpGrid<f64> = [[0.5; FEATURE_DIM]; 3];
+        let mut lo_me: StumpGrid<f64> = [[0.5; FEATURE_DIM]; 3];
+        let mut hi_me: StumpGrid<f64> = [[0.5; FEATURE_DIM]; 3];
+        for ti in 0..STUMP_THR.len() {
+            for f in 1..FEATURE_DIM {
+                let ln = f64::from(lo_n[ti][f]);
+                let hn = (n - lo_n[ti][f] as usize) as f64;
+                if ln > 0.0 {
+                    lo_ms[ti][f] = lo_s[ti][f] / ln;
+                    lo_me[ti][f] = f64::from(lo_el[ti][f]) / ln;
+                }
+                if hn > 0.0 {
+                    hi_ms[ti][f] = hi_s[ti][f] / hn;
+                    hi_me[ti][f] = f64::from(total_el - lo_el[ti][f]) / hn;
+                }
+            }
+        }
+        let mut loss: StumpGrid<f64> = [[0.0; FEATURE_DIM]; 3];
+        for (i_row, (x, &y_s)) in xs.iter().zip(ys).enumerate() {
+            if MASKED && fold_of[i_row] == skip_fold {
+                continue;
+            }
+            for (ti, &thr) in STUMP_THR.iter().enumerate() {
+                for f in 0..FEATURE_DIM {
+                    let pred = if x[f] < thr {
+                        lo_ms[ti][f]
+                    } else {
+                        hi_ms[ti][f]
+                    };
+                    let d = y_s - pred;
+                    loss[ti][f] += d * d;
+                }
+            }
+        }
+        // Same scan order as the `[feature][threshold]` layout: feature-major, first strict minimum wins.
+        let mut best_loss = f64::INFINITY;
+        for f in 1..FEATURE_DIM {
+            for (ti, &thr) in STUMP_THR.iter().enumerate() {
+                if loss[ti][f] < best_loss {
+                    best_loss = loss[ti][f];
+                    self.feature_idx = f;
+                    self.threshold = thr;
+                    self.lo_score = lo_ms[ti][f];
+                    self.hi_score = hi_ms[ti][f];
+                    self.lo_el = lo_me[ti][f];
+                    self.hi_el = hi_me[ti][f];
+                }
+            }
+        }
+    }
+}
+
 impl Surrogate for LinearStumpBaseline {
     fn name(&self) -> &'static str {
         "linear_stump_baseline"
@@ -295,60 +684,25 @@ impl Surrogate for LinearStumpBaseline {
         if rows.is_empty() {
             return;
         }
-        self.mean_tok = rows.iter().map(|r| r.tok as f64).sum::<f64>() / rows.len() as f64;
-        let mut best_loss = f64::INFINITY;
-        let thresholds = [0.25, 0.5, 0.75];
-        for idx in 1..6 {
-            for &thr in &thresholds {
-                let (mut lo_s, mut lo_e, mut lo_n) = (0.0, 0.0, 0.0);
-                let (mut hi_s, mut hi_e, mut hi_n) = (0.0, 0.0, 0.0);
-                for r in rows {
-                    let v = r.to_vec()[idx];
-                    let y_e = if r.el { 1.0 } else { 0.0 };
-                    let y_s = if r.el {
-                        0.6 * r.a + 0.25 * r.cov + 0.15 * r.w
-                    } else {
-                        0.0
-                    };
-                    if v < thr {
-                        lo_s += y_s;
-                        lo_e += y_e;
-                        lo_n += 1.0;
-                    } else {
-                        hi_s += y_s;
-                        hi_e += y_e;
-                        hi_n += 1.0;
-                    }
-                }
-                let lo_ms = if lo_n > 0.0 { lo_s / lo_n } else { 0.5 };
-                let hi_ms = if hi_n > 0.0 { hi_s / hi_n } else { 0.5 };
-                let lo_me = if lo_n > 0.0 { lo_e / lo_n } else { 0.5 };
-                let hi_me = if hi_n > 0.0 { hi_e / hi_n } else { 0.5 };
-                let mut loss = 0.0;
-                for r in rows {
-                    let v = r.to_vec()[idx];
-                    let y_s = if r.el {
-                        0.6 * r.a + 0.25 * r.cov + 0.15 * r.w
-                    } else {
-                        0.0
-                    };
-                    let pred = if v < thr { lo_ms } else { hi_ms };
-                    loss += (y_s - pred).powi(2);
-                }
-                if loss < best_loss {
-                    best_loss = loss;
-                    self.feature_idx = idx;
-                    self.threshold = thr;
-                    self.lo_score = lo_ms;
-                    self.hi_score = hi_ms;
-                    self.lo_el = lo_me;
-                    self.hi_el = hi_me;
-                }
-            }
-        }
+        let p = PreparedRows::new(rows);
+        self.fit_soa::<false>(&p.xs, &p.ys, &p.el, &p.tok, &[], u32::MAX);
     }
 
-    fn predict(&self, x: &[f64; 6]) -> Prediction {
+    fn fit_masked(
+        &mut self,
+        _rows: &[FeatureRow],
+        xs: &[[f64; FEATURE_DIM]],
+        ys: &[f64],
+        el: &[bool],
+        tok: &[u64],
+        fold_of: &[u32],
+        skip_fold: u32,
+        _override_prior: bool,
+    ) {
+        self.fit_soa::<true>(xs, ys, el, tok, fold_of, skip_fold);
+    }
+
+    fn predict(&self, x: &[f64; FEATURE_DIM]) -> Prediction {
         let (score, p_el) = if x[self.feature_idx] < self.threshold {
             (self.lo_score, self.lo_el)
         } else {
@@ -372,58 +726,116 @@ pub struct CvMetrics {
     pub tok_mae: f64,
 }
 
-/// Group k-fold cross-validation grouped by `case_id` to prevent case leakage (`D14-02`).
-pub fn group_kfold_cv<S: Surrogate + Default>(rows: &[FeatureRow], k_folds: usize) -> Res<CvMetrics> {
-    let cases: Vec<String> = rows
-        .iter()
-        .map(|r| r.case_id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let folds = k_folds.clamp(2, cases.len().max(2));
-    if cases.len() < 2 {
+#[derive(Clone, Copy, PartialEq)]
+enum CvPrior {
+    Row,
+    Zero,
+    Cultural,
+}
+
+fn cv_core<S: Surrogate + Default>(
+    rows: &[FeatureRow],
+    groups: &[u32],
+    n_groups: usize,
+    k_folds: usize,
+    prior: CvPrior,
+    at: &str,
+    count_field: &str,
+) -> Res<CvMetrics> {
+    let folds = k_folds.clamp(2, n_groups.max(2));
+    if n_groups < 2 {
         return Err(Fault::new(
             Code::Input,
-            json!({ "at": "group_kfold_cv", "distinct_cases": cases.len() }),
+            json!({ "at": at, count_field: n_groups }),
         ));
     }
+    let mut p = PreparedRows::new(rows);
+    if prior == CvPrior::Zero {
+        for x in &mut p.xs {
+            x[7] = 0.0;
+        }
+    }
+    let (ops, n_ops) = if prior == CvPrior::Cultural {
+        intern_ranked(rows.iter().map(|r| r.operator.as_str()), rows.len())
+    } else {
+        (Vec::new(), 0)
+    };
+    let dead: Vec<bool> = if prior == CvPrior::Cultural {
+        rows.iter()
+            .map(|r| !r.el || r.guard_reject_count > 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fold_of: Vec<u32> = groups.iter().map(|&g| g % folds as u32).collect();
+    let mut fold_counts = vec![0usize; folds];
+    for &f in &fold_of {
+        fold_counts[f as usize] += 1;
+    }
+    let mut rate = vec![0.0f64; n_ops];
+    let mut tot = vec![0u32; n_ops];
+    let mut dd = vec![0u32; n_ops];
     let mut sq_err = 0.0;
     let mut el_ok = 0usize;
     let mut tok_err = 0.0;
     let mut count = 0usize;
-    for fold in 0..folds {
-        let test_cases: BTreeSet<&str> = cases
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| idx % folds == fold)
-            .map(|(_, c)| c.as_str())
-            .collect();
-        let train: Vec<FeatureRow> = rows
-            .iter()
-            .filter(|r| !test_cases.contains(r.case_id.as_str()))
-            .cloned()
-            .collect();
-        let test: Vec<&FeatureRow> = rows
-            .iter()
-            .filter(|r| test_cases.contains(r.case_id.as_str()))
-            .collect();
-        if train.is_empty() || test.is_empty() {
+    let override_prior = prior != CvPrior::Row;
+    for fold in 0..folds as u32 {
+        let test_n = fold_counts[fold as usize];
+        let train_n = rows.len() - test_n;
+        if train_n == 0 || test_n == 0 {
             continue;
         }
+        if prior == CvPrior::Cultural {
+            tot.fill(0);
+            dd.fill(0);
+            for ((&fl, &o), &d) in fold_of.iter().zip(&ops).zip(&dead) {
+                if fl != fold {
+                    let o = o as usize;
+                    tot[o] += 1;
+                    dd[o] += u32::from(d);
+                }
+            }
+            for o in 0..n_ops {
+                rate[o] = if tot[o] == 0 {
+                    0.0
+                } else {
+                    sanitize_unit(f64::from(dd[o]) / f64::from(tot[o]))
+                };
+            }
+            for (x, &o) in p.xs.iter_mut().zip(&ops) {
+                x[7] = rate[o as usize];
+            }
+        }
         let mut model = S::default();
-        model.fit(&train);
-        for row in test {
-            let pred = model.predict(&row.to_vec());
-            let y_s = if row.el {
-                0.6 * row.a + 0.25 * row.cov + 0.15 * row.w
-            } else {
-                0.0
-            };
-            sq_err += (y_s - pred.score).powi(2);
-            if (pred.p_el >= 0.5) == row.el {
+        model.fit_masked(
+            rows,
+            &p.xs,
+            &p.ys,
+            &p.el,
+            &p.tok,
+            &fold_of,
+            fold,
+            override_prior,
+        );
+        for ((((&x, &y_s), &is_el), &t), &fl) in p
+            .xs
+            .iter()
+            .zip(&p.ys)
+            .zip(&p.el)
+            .zip(&p.tok)
+            .zip(&fold_of)
+        {
+            if fl != fold {
+                continue;
+            }
+            let pred = model.predict(&x);
+            let d = y_s - pred.score;
+            sq_err += d * d;
+            if (pred.p_el >= 0.5) == is_el {
                 el_ok += 1;
             }
-            tok_err += (row.tok as f64 - pred.est_tok).abs();
+            tok_err += (t as f64 - pred.est_tok).abs();
             count += 1;
         }
     }
@@ -437,12 +849,59 @@ pub fn group_kfold_cv<S: Surrogate + Default>(rows: &[FeatureRow], k_folds: usiz
     })
 }
 
+/// Group k-fold cross-validation grouped by `case_id` to prevent case leakage (`D14-02`).
+pub fn group_kfold_cv<S: Surrogate + Default>(rows: &[FeatureRow], k_folds: usize) -> Res<CvMetrics> {
+    let (groups, n_groups) = intern_ranked(rows.iter().map(|r| r.case_id.as_str()), rows.len());
+    cv_core::<S>(
+        rows,
+        &groups,
+        n_groups,
+        k_folds,
+        CvPrior::Row,
+        "group_kfold_cv",
+        "distinct_cases",
+    )
+}
+
+/// Group k-fold cross-validation grouped by `source_repo_hash` (fallback `case_id`) with
+/// strictly out-of-fold calculation of `prior_death_rate` (`Plan 037` L1-02 + Senate R2 #2).
+/// When `use_cultural` is true, operator death rates are computed exclusively inside each fold's
+/// training split and projected onto both train and validation rows, preventing label leakage.
+pub fn group_kfold_cv_cultural<S: Surrogate + Default>(
+    rows: &[FeatureRow],
+    k_folds: usize,
+    use_cultural: bool,
+) -> Res<CvMetrics> {
+    fn group_key(r: &FeatureRow) -> &str {
+        r.source_repo_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(r.case_id.as_str())
+    }
+    let (groups, n_groups) = intern_ranked(rows.iter().map(group_key), rows.len());
+    let prior = if use_cultural {
+        CvPrior::Cultural
+    } else {
+        CvPrior::Zero
+    };
+    cv_core::<S>(
+        rows,
+        &groups,
+        n_groups,
+        k_folds,
+        prior,
+        "group_kfold_cv_cultural",
+        "distinct_groups",
+    )
+}
+
 /// Scores candidate `AgentGenome` proposals with a fitted `Surrogate` while strictly enforcing
-/// `require_plan14_gate(runs)` (`E_CONSIST` on replay-only histories) and `epsilon` exploration (`D14-03`).
+/// `require_plan14_gate(runs)` (`E_CONSIST` on replay-only histories) and `epsilon` exploration (`D14-03`, `L0-04`).
 pub fn propose_guided<S: Surrogate>(
     runs: &[Run],
     surrogate: &S,
-    candidates: Vec<(AgentGenome, [f64; 6])>,
+    candidates: Vec<(AgentGenome, [f64; FEATURE_DIM])>,
     top_n: usize,
     epsilon: f64,
     seed: u64,
@@ -451,22 +910,33 @@ pub fn propose_guided<S: Surrogate>(
     if candidates.is_empty() || top_n == 0 {
         return Err(Fault::new(Code::Input, json!({ "at": "propose_guided" })));
     }
-    let mut scored: Vec<(AgentGenome, Prediction)> = candidates
+    let scored: Vec<(String, f64, (AgentGenome, Prediction))> = candidates
         .into_iter()
         .map(|(g, x)| {
             let mut p = surrogate.predict(&x);
             if !p.acquisition.is_finite() {
                 p.acquisition = 0.0;
             }
-            (g, p)
+            (g.hash(), p.acquisition, (g, p))
         })
         .collect();
-    let rank_acq = |v: f64| if v.is_finite() { v } else { f64::NEG_INFINITY };
-    scored.sort_by(|a, b| {
-        rank_acq(b.1.acquisition)
-            .total_cmp(&rank_acq(a.1.acquisition))
-            .then_with(|| a.0.hash().cmp(&b.0.hash()))
-    });
+    Ok(select_ranked(scored, top_n, epsilon, seed)
+        .into_iter()
+        .map(|(_, _, item)| item)
+        .collect())
+}
+
+/// Shared ranked selection for every `propose` ranker (`Plan 045` T43-05a): highest score first,
+/// ties broken by hash, and with probability `epsilon` (clamped to `>= MIN_EPSILON`) a uniform
+/// pick from the rest, so no ranker can starve exploration. Non-finite scores rank last.
+pub fn select_ranked<T>(
+    mut scored: Vec<(String, f64, T)>,
+    top_n: usize,
+    epsilon: f64,
+    seed: u64,
+) -> Vec<(String, f64, T)> {
+    let rank = |v: f64| if v.is_finite() { v } else { f64::NEG_INFINITY };
+    scored.sort_by(|a, b| rank(b.1).total_cmp(&rank(a.1)).then_with(|| a.0.cmp(&b.0)));
     let mut rng = Rng::new(seed);
     let eps = if epsilon.is_finite() {
         epsilon.clamp(MIN_EPSILON, 1.0)
@@ -483,11 +953,19 @@ pub fn propose_guided<S: Surrogate>(
         };
         selected.push(scored.remove(pick_idx));
     }
-    Ok(selected)
+    selected
 }
 
-/// Helper to build a feature vector for an `AgentGenome` candidate during `propose --guided`.
-pub fn genome_features(genome: &AgentGenome, generation: u32, operator: &str) -> [f64; 6] {
+/// Helper to build a pre-execution feature vector for an `AgentGenome` candidate (`L0-04`).
+/// Matches `FeatureRow::to_vec()` column-for-column with zero train/serve skew.
+pub fn genome_features_with_context(
+    genome: &AgentGenome,
+    generation: u32,
+    operator: &str,
+    parent_count: usize,
+    risk_hint: f64,
+    prior_death_rate: f64,
+) -> [f64; FEATURE_DIM] {
     let families: BTreeSet<&str> = genome.seats.values().map(|s| s.family.as_str()).collect();
     let diversity = if genome.seats.is_empty() {
         0.0
@@ -499,16 +977,24 @@ pub fn genome_features(genome: &AgentGenome, generation: u32, operator: &str) ->
         "flip" => 0.25,
         "swap" => 0.50,
         "cross" => 0.75,
+        "genesis" => 1.0,
         _ => 0.0,
     };
     [
         1.0,
         (generation as f64 / 10.0).min(1.0),
         op_code,
-        0.5,
-        diversity.clamp(0.0, 1.0),
+        (parent_count as f64 / 2.0).min(1.0),
+        sanitize_unit(diversity),
         (defaults as f64 / 12.0).min(1.0),
+        sanitize_unit(risk_hint),
+        sanitize_unit(prior_death_rate),
     ]
+}
+
+/// Convenience wrapper for `genome_features_with_context` with default pre-execution context (`parent_count=1`, `risk_hint=0.2`, `prior_death_rate=0.0`).
+pub fn genome_features(genome: &AgentGenome, generation: u32, operator: &str) -> [f64; FEATURE_DIM] {
+    genome_features_with_context(genome, generation, operator, 1, 0.2, 0.0)
 }
 
 /// Summarizes a fitness vector for trajectory export and diagnostics.

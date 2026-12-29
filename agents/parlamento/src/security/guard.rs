@@ -115,4 +115,65 @@ mod tests {
         );
         assert_eq!(leaked_in_task.verdict, Verdict::BLOCKED);
     }
+
+    #[test]
+    fn scan_session_without_session_project_path_blocks_any_personal_project_path() {
+        let project = concat!("/ho", "me/dev/core");
+        let artifact = serde_json::json!({
+            "projectPath": project,
+            "scope": "root"
+        })
+        .to_string();
+        let report = scan_session("Evaluar idea", &artifact, None);
+        assert_eq!(report.verdict, Verdict::BLOCKED);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.kind == GuardKind::PERSONAL && finding.path == "artifact"));
+    }
+
+    #[test]
+    fn scan_session_blocks_project_path_with_extra_subpath_or_suffix() {
+        let project = concat!("/ho", "me/dev/core");
+        for candidate in [
+            concat!("/ho", "me/dev/core/subdir"),
+            concat!("/ho", "me/dev/core-copy"),
+            concat!("/ho", "me/dev/core/"),
+        ] {
+            let artifact = serde_json::json!({
+                "projectPath": candidate,
+                "scope": "root"
+            })
+            .to_string();
+            let report = scan_session("Evaluar idea", &artifact, Some(project));
+            assert_eq!(
+                report.verdict,
+                Verdict::BLOCKED,
+                "un projectPath que solo comparte prefijo debe bloquearse: {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_session_scans_non_object_or_invalid_json_raw() {
+        let project = concat!("/ho", "me/dev/core");
+        let artifacts = [
+            // Array JSON válido: no es objeto, se escanea crudo.
+            serde_json::json!([{ "projectPath": project }]).to_string(),
+            // Cadena JSON válida con la ruta.
+            serde_json::json!(project).to_string(),
+            // JSON inválido (truncado) que contiene la ruta.
+            format!("{{\"projectPath\": \"{project}\""),
+            // Texto plano.
+            format!("projectPath={project}"),
+        ];
+        for artifact in &artifacts {
+            let report = scan_session("Evaluar idea", artifact, Some(project));
+            assert_eq!(
+                report.verdict,
+                Verdict::BLOCKED,
+                "un expediente no objeto o inválido debe escanearse crudo: {artifact}"
+            );
+        }
+    }
 }

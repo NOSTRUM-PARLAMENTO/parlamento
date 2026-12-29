@@ -10,5 +10,8 @@ publish = false
 
 [dependencies]
 ignore = "0.4.35"
-regex = "1"
+memchr = "2"
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+regex = "1"

@@ -41,8 +41,9 @@ Aplica esta fase antes de `parlamento_start` cuando la petición parezca `commit
 
 1. Llama a `parlamento_start` con `project_path`, `prompt` y los indicadores que correspondan a la petición (`track`, `committee`, `high_risk`, `irreversible`, `urgent`).
 2. Guarda `directory` como `session_dir`.
-3. Llama a `tasks_list` una vez para comprobar qué harnesses/modelos están disponibles en Deska.
-4. Muestra al usuario en 2–4 líneas: `track`, cámaras pendientes y máximo de rondas.
+3. Si la respuesta trae `checkpoint`, el proyecto tiene `checkpoint.total` rutas sin commit. Detente antes de lanzar cámaras o agentes: muestra `checkpoint.files` al usuario y propón un commit con `git_ship` y esos archivos. Sigue solo cuando el usuario haga el commit o diga que continúes sin él. Sin commit, el diff del agente se mezcla con esos cambios y no se puede revertir solo lo suyo.
+4. Llama a `tasks_list` una vez para comprobar qué harnesses/modelos están disponibles en Deska.
+5. Muestra al usuario en 2–4 líneas: `track`, cámaras pendientes y máximo de rondas.
 
 ### 2. Ejecutar el bucle de cámaras
 
@@ -85,11 +86,24 @@ Cuando `parlamento_status` devuelva `ready_for_promulgation: true`:
    - Con `PARLAMENTO_RECEIPT_KEY` va firmado con HMAC-SHA256.
    - `parlamento verify-receipt <ruta>` falla con `E_RECEIPT` si algo cambió.
 
-### 4. Cierre o cancelación
+### 4. Publicar con Inquisitor
+
+Al terminar el trabajo de la sesión (tras promulgar o tras implementar el plan), publica con Inquisitor. No elijas tú entre `main`, rama o worktree:
+
+1. Llama a `git_ship` (MCP `inquisitor`) con `repo` y, en `files`, solo los archivos de esta sesión: los de `publish_with.files` del informe de promulgación más los que editaste. Otros agentes pueden tener cambios en el mismo árbol.
+2. Rust elige el carril y lo informa en `data.lane`:
+   - `DIRECTO_A_MAIN`: solo documentación fuera de rutas exportables. Commit y push a `main` sin `--force`.
+   - `PR_EN_RAMA`: ya estás en una rama de tarea. Commit con pruebas y PR.
+   - `WORKTREE_Y_PR`: hay código o configuración en `main`. Mueve solo esos archivos a un worktree nuevo, hace commit con pruebas y abre el PR.
+3. Sin `confirm`, `git_ship` devuelve el plan. Pasa `confirm: true` si el usuario pidió publicar o si `.inquisitor.json` tiene `publish.autoShip: true`.
+4. Nunca hagas merge sin orden del usuario. Informa el carril, el commit y la URL del PR.
+5. No hagas commit mientras un agente o una cámara siguen trabajando: el commit capturaría archivos a medio editar.
+
+### 5. Cierre o cancelación
 
 Si el usuario cancela la sesión o un bloqueo impide continuar, llama a `parlamento_close` con `session_dir` y, si el usuario dejó feedback, pasa `rating`, `track_fit` y `feedback`.
 
-### 5. Segunda mirada (opcional post-ejecución)
+### 6. Segunda mirada (opcional post-ejecución)
 
 Cuando el usuario ejecute el plan promulgado y quiera auditar el resultado contra el decreto original, o cuando haga una corrección recurrente que deba quedar como regla permanente, usa el recurso MCP `skill://parlamento/segunda-mirada.md` (o el prompt `segunda_mirada`), preferiblemente desde un hilo separado del ejecutor.
 

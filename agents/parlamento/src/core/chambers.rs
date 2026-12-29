@@ -25,14 +25,35 @@ impl Chamber {
     ];
 
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.to_ascii_lowercase().as_str() {
-            "lower_house" | "lower-house" | "camara_baja" => Self::LowerHouse,
-            "senate" | "senado" => Self::Senate,
-            "budget" | "presupuesto" => Self::Budget,
-            "president" | "presidencia" => Self::President,
-            "guard" | "guardia" => Self::Guard,
-            _ => return None,
-        })
+        if value.eq_ignore_ascii_case("lower_house")
+            || value.eq_ignore_ascii_case("lower-house")
+            || value.eq_ignore_ascii_case("camara_baja")
+        {
+            Some(Self::LowerHouse)
+        } else if value.eq_ignore_ascii_case("senate") || value.eq_ignore_ascii_case("senado") {
+            Some(Self::Senate)
+        } else if value.eq_ignore_ascii_case("budget") || value.eq_ignore_ascii_case("presupuesto") {
+            Some(Self::Budget)
+        } else if value.eq_ignore_ascii_case("president")
+            || value.eq_ignore_ascii_case("presidencia")
+        {
+            Some(Self::President)
+        } else if value.eq_ignore_ascii_case("guard") || value.eq_ignore_ascii_case("guardia") {
+            Some(Self::Guard)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::LowerHouse => 0,
+            Self::Senate => 1,
+            Self::Budget => 2,
+            Self::President => 3,
+            Self::Guard => 4,
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -81,13 +102,25 @@ pub struct ColosseumSpec {
 
 impl Track {
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.to_ascii_lowercase().as_str() {
-            "fast_track" | "fast-track" | "consent" => Self::FastTrack,
-            "committee" | "comision" => Self::Committee,
-            "urgent" | "urgente" => Self::Urgent,
-            "plenary_colosseum" | "plenary" | "colosseum" | "pleno" => Self::PlenaryColosseum,
-            _ => return None,
-        })
+        if value.eq_ignore_ascii_case("fast_track")
+            || value.eq_ignore_ascii_case("fast-track")
+            || value.eq_ignore_ascii_case("consent")
+        {
+            Some(Self::FastTrack)
+        } else if value.eq_ignore_ascii_case("committee") || value.eq_ignore_ascii_case("comision")
+        {
+            Some(Self::Committee)
+        } else if value.eq_ignore_ascii_case("urgent") || value.eq_ignore_ascii_case("urgente") {
+            Some(Self::Urgent)
+        } else if value.eq_ignore_ascii_case("plenary_colosseum")
+            || value.eq_ignore_ascii_case("plenary")
+            || value.eq_ignore_ascii_case("colosseum")
+            || value.eq_ignore_ascii_case("pleno")
+        {
+            Some(Self::PlenaryColosseum)
+        } else {
+            None
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -148,14 +181,20 @@ pub enum Committee {
 
 impl Committee {
     pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.to_ascii_lowercase().as_str() {
-            "none" | "" => Self::None,
-            "tech" | "tecnica" => Self::Tech,
-            "strategy" | "estrategia" => Self::Strategy,
-            "ui" | "design" => Self::Ui,
-            "writing" | "redaccion" => Self::Writing,
-            _ => return None,
-        })
+        if value.is_empty() || value.eq_ignore_ascii_case("none") {
+            Some(Self::None)
+        } else if value.eq_ignore_ascii_case("tech") || value.eq_ignore_ascii_case("tecnica") {
+            Some(Self::Tech)
+        } else if value.eq_ignore_ascii_case("strategy") || value.eq_ignore_ascii_case("estrategia")
+        {
+            Some(Self::Strategy)
+        } else if value.eq_ignore_ascii_case("ui") || value.eq_ignore_ascii_case("design") {
+            Some(Self::Ui)
+        } else if value.eq_ignore_ascii_case("writing") || value.eq_ignore_ascii_case("redaccion") {
+            Some(Self::Writing)
+        } else {
+            None
+        }
     }
 
     pub fn as_str(self) -> &'static str {

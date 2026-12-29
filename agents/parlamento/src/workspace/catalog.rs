@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-const CATALOG_JSON: &str = include_str!("../../baml_src/catalog.json");
+pub(crate) const CATALOG_JSON: &str = include_str!("../../baml_src/catalog.json");
 const CHAMBERS: &[&str] = &["lower_house", "senate", "budget", "president", "guard"];
 const MODEL_CHAMBERS: &[&str] = &["lower_house", "senate", "budget", "president"];
 

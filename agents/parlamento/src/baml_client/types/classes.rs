@@ -144,7 +144,7 @@ pub struct DecisionOption {
     pub id: String,
     pub label: String,
     pub tradeoff: String,
-    pub recommended: bool,
+    pub recommended: Option<bool>,
 }
 
 

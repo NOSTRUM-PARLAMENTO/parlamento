@@ -1,0 +1,16 @@
+{
+  "harness": "vllm",
+  "chambers": {
+    "lower_house": { "harness": "vllm", "model": "Qwen3 30B A3B", "family": "Alibaba" },
+    "senate": { "harness": "vllm", "model": "Gemma 3 27B", "family": "Google" },
+    "budget": { "harness": "vllm", "model": "gpt-oss-120b", "family": "OpenAI" },
+    "president": { "harness": "vllm", "model": "gpt-oss-120b", "family": "OpenAI" }
+  },
+  "models": {
+    "gpt-oss-120b": { "id": "openai/gpt-oss-120b", "base_url": "http://127.0.0.1:8001/v1" },
+    "Qwen3 30B A3B": { "id": "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8", "base_url": "http://127.0.0.1:8002/v1" },
+    "Gemma 3 27B": { "id": "RedHatAI/gemma-3-27b-it-FP8-dynamic", "base_url": "http://127.0.0.1:8003/v1" }
+  },
+  "max_calls": 14,
+  "max_attempts": 2
+}

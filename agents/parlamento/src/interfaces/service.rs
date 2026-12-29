@@ -187,6 +187,17 @@ pub fn prepare(
     chamber_name: &str,
     skill_names: &[String],
 ) -> Result<PrepareOutput, String> {
+    let selection = (!skill_names.is_empty()).then_some(skill_names);
+    prepare_with(session, chamber_name, selection)
+}
+
+/// `None` loads the catalog defaults; `Some` loads exactly that list, even when empty, so a Darwin
+/// phenotype without skills in a chamber is not silently given the shipped defaults.
+pub fn prepare_with(
+    session: &Session,
+    chamber_name: &str,
+    skill_names: Option<&[String]>,
+) -> Result<PrepareOutput, String> {
     ensure_open(session)?;
     let chamber = assert_chamber(chamber_name)?;
     if chamber == Chamber::Guard {
@@ -194,10 +205,10 @@ pub fn prepare(
             "El guardia no usa un modelo. Ejecuta `parlamento session <carpeta> guard`.".into(),
         );
     }
-    let selected = if skill_names.is_empty() {
-        chamber_spec(chamber)?.skills
-    } else {
-        select_names(chamber.as_str(), skill_names)?
+    let selected = match skill_names {
+        None => chamber_spec(chamber)?.skills,
+        Some([]) => Vec::new(),
+        Some(names) => select_names(chamber.as_str(), names)?,
     };
     let assigned = assigned_names(chamber.as_str())?;
     let unavailable = assigned
@@ -700,7 +711,7 @@ pub fn close_session(
     Ok(record)
 }
 
-fn load_receipts(artifact_path: &str) -> Result<Vec<Receipt>, String> {
+pub(crate) fn load_receipts(artifact_path: &str) -> Result<Vec<Receipt>, String> {
     let receipt_path = format!("{artifact_path}.receipts.json");
     if Path::new(&receipt_path).is_file() {
         serde_json::from_str(

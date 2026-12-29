@@ -1,5 +1,6 @@
+use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -8,6 +9,41 @@ use crate::core::chambers::Track;
 use crate::security::guard;
 
 const ADR_MAX_LINES: usize = 80;
+const MAX_SLUG_LEN: usize = 128;
+
+fn reject_symlinks_under(root: &Path, target: &Path) -> Result<(), String> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| format!("Ruta fuera del proyecto destino: {}", target.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "Enlace simbólico prohibido dentro del proyecto: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "Componente de ruta inválido en promulgación: {}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 struct PlannedWrite {
     path: PathBuf,
@@ -34,6 +70,32 @@ pub struct PromulgationReport {
     pub chosen_option: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<String>,
+    /// Siguiente paso tras promulgar: Inquisitor elige el carril de publicación (`git_ship`).
+    /// Parlamento no publica ni autoriza publicar; solo nombra la herramienta y los archivos.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_with: Option<PublishHint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishHint {
+    pub server: &'static str,
+    pub tool: &'static str,
+    pub cli: String,
+    pub repo: String,
+    pub files: Vec<String>,
+}
+
+impl PublishHint {
+    pub fn new(project_root: &Path, files: Vec<String>) -> Self {
+        let repo = project_root.to_string_lossy().into_owned();
+        PublishHint {
+            server: "inquisitor",
+            tool: "git_ship",
+            cli: format!("inquisitor ship --repo {repo} {}", files.join(" ")).trim_end().to_string(),
+            repo,
+            files,
+        }
+    }
 }
 
 /// What the chambers and the human added beyond the decree itself.
@@ -56,12 +118,14 @@ pub fn promulgate(
         return Err("El proyecto destino debe ser un directorio, no un enlace.".into());
     }
     let docs_dir = project_root.join("docs");
-    let mut files = Vec::new();
-    let mut writes = Vec::new();
+    reject_symlinks_under(project_root, &docs_dir)?;
+    let mut files = Vec::with_capacity(5);
+    let mut writes = Vec::with_capacity(5);
     let mut adr_ref: Option<String> = None;
 
     let plan_slug = sanitize_slug(&decree.plan_slug)?;
     let plans_dir = docs_dir.join("plans");
+    reject_symlinks_under(project_root, &plans_dir)?;
     let next_plan = next_sequence(&plans_dir, 3);
     let plan_filename = format!("{next_plan:03}-{plan_slug}.md");
     let plan_relative = format!("docs/plans/{plan_filename}");
@@ -78,6 +142,7 @@ pub fn promulgate(
         };
         let slug = sanitize_slug(&adr.slug)?;
         let adr_dir = docs_dir.join("adr");
+        reject_symlinks_under(project_root, &adr_dir)?;
 
         if use_graph_store {
             let mut graph = parlamento_graph::load_graph(project_root)
@@ -162,9 +227,11 @@ pub fn promulgate(
                 ));
             }
             let (index_write, index_mode) =
-                plan_adr_index(&adr_dir, next_num, &filename, &adr.title, date)?;
+                plan_adr_index(project_root, &adr_dir, next_num, &filename, &adr.title, date)?;
+            let adr_target = adr_dir.join(&filename);
+            reject_symlinks_under(project_root, &adr_target)?;
             writes.push(PlannedWrite {
-                path: adr_dir.join(&filename),
+                path: adr_target,
                 content,
                 previous: None,
             });
@@ -186,8 +253,10 @@ pub fn promulgate(
     // Plan file: always generated under docs/plans/NNN-<slug>.md (cervantes compact format)
     let plan_content = render_plan(decree, track, date, adr_ref.as_deref(), record);
     check_safe_markdown(&plan_content, &plan_relative)?;
+    let plan_target = plans_dir.join(&plan_filename);
+    reject_symlinks_under(project_root, &plan_target)?;
     writes.push(PlannedWrite {
-        path: plans_dir.join(&plan_filename),
+        path: plan_target,
         content: plan_content,
         previous: None,
     });
@@ -204,6 +273,7 @@ pub fn promulgate(
         .filter(|text| !text.is_empty())
     {
         let (write, mode) = plan_incremental(
+            project_root,
             docs_dir.join("00-goals.md"),
             "Project goals",
             goals_update,
@@ -225,6 +295,7 @@ pub fn promulgate(
         .filter(|text| !text.is_empty())
     {
         let (write, mode) = plan_incremental(
+            project_root,
             docs_dir.join("01-roadmap.md"),
             "Project roadmap",
             roadmap_update,
@@ -243,6 +314,8 @@ pub fn promulgate(
         commit_writes(&writes)?;
     }
 
+    let publish_with = (!dry_run)
+        .then(|| PublishHint::new(project_root, files.iter().map(|f| f.path.clone()).collect()));
     Ok(PromulgationReport {
         dry_run,
         track,
@@ -251,6 +324,7 @@ pub fn promulgate(
         options: decree.options.clone().unwrap_or_default(),
         chosen_option: record.chosen.map(|option| option.id.clone()),
         receipt: None,
+        publish_with,
     })
 }
 
@@ -263,40 +337,79 @@ fn render_adr(
     decree: &PresidentialDecree,
     record: Deliberation,
 ) -> String {
-    let positives = if adr.positive_consequences.is_empty() {
-        "- Sin consecuencias positivas registradas.".to_string()
-    } else {
-        adr.positive_consequences
-            .iter()
-            .map(|item| format!("- {item}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let tradeoffs = if adr.tradeoffs.is_empty() {
-        "- Sin trade-offs registrados.".to_string()
-    } else {
-        adr.tradeoffs
-            .iter()
-            .map(|item| format!("- {item}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let dissent_section = dissent_section(record.dissent);
-    let menu = option_lines(decree, record.chosen);
-    let menu = if menu.is_empty() { menu } else { format!("\n{menu}") };
-    format!(
-        "# ADR-{number:04}: {}\n\n**Date:** {date}\n**Status:** Aceptado\n**Deciders:** Parlamento (Presidencia)\n**Track:** `{}` | **Residual risk:** {}/25\n\n## Context\n\n{}\n\n## Debated options\n\n- **Tesis:** {}\n- **Antítesis:** {}{menu}\n\n## Decision\n\n{}\n\n## Consequences\n\n### Positive\n\n{positives}\n\n### Trade-offs\n\n{tradeoffs}\n\n{dissent_section}## References\n\n- Related plan: [../plans/{plan_filename}](../plans/{plan_filename})\n- Affected goals: `docs/00-goals.md`\n",
+    let est = 512
+        + adr.title.len()
+        + adr.context.len()
+        + adr.thesis.len()
+        + adr.antithesis.len()
+        + adr.decision.len()
+        + adr.positive_consequences.len() * 48
+        + adr.tradeoffs.len() * 48
+        + record.dissent.len() * 48;
+    let mut out = String::with_capacity(est);
+
+    let _ = write!(
+        out,
+        "# ADR-{number:04}: {}\n\n**Date:** {date}\n**Status:** Aceptado\n**Deciders:** Parlamento (Presidencia)\n**Track:** `{}` | **Residual risk:** {}/25\n\n## Context\n\n{}\n\n## Debated options\n\n- **Tesis:** {}\n- **Antítesis:** {}",
         adr.title,
         track.as_str(),
         adr.residual_risk_score,
         adr.context,
         adr.thesis,
         adr.antithesis,
-        adr.decision,
-    )
+    );
+    write_option_lines(&mut out, decree, record.chosen, true);
+
+    out.push_str("\n\n## Decision\n\n");
+    out.push_str(&adr.decision);
+    out.push_str("\n\n## Consequences\n\n### Positive\n\n");
+    if adr.positive_consequences.is_empty() {
+        out.push_str("- Sin consecuencias positivas registradas.");
+    } else {
+        for (idx, item) in adr.positive_consequences.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str("- ");
+            out.push_str(item);
+        }
+    }
+
+    out.push_str("\n\n### Trade-offs\n\n");
+    if adr.tradeoffs.is_empty() {
+        out.push_str("- Sin trade-offs registrados.");
+    } else {
+        for (idx, item) in adr.tradeoffs.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str("- ");
+            out.push_str(item);
+        }
+    }
+
+    out.push_str("\n\n");
+    if !record.dissent.is_empty() {
+        out.push_str("## Dissent\n\n");
+        for (idx, item) in record.dissent.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str("- ");
+            out.push_str(item);
+        }
+        out.push_str("\n\n");
+    }
+
+    let _ = write!(
+        out,
+        "## References\n\n- Related plan: [../plans/{plan_filename}](../plans/{plan_filename})\n- Affected goals: `docs/00-goals.md`\n"
+    );
+    out
 }
 
 fn plan_adr_index(
+    project_root: &Path,
     adr_dir: &Path,
     number: usize,
     filename: &str,
@@ -304,12 +417,15 @@ fn plan_adr_index(
     date: &str,
 ) -> Result<(PlannedWrite, String), String> {
     let index_path = adr_dir.join("README.md");
-    let row = format!("| [{number:04}]({filename}) | {title} | Aceptado | {date} |\n");
+    reject_symlinks_under(project_root, &index_path)?;
+    let mut row = String::with_capacity(filename.len() + title.len() + date.len() + 32);
+    let _ = writeln!(row, "| [{number:04}]({filename}) | {title} | Aceptado | {date} |");
     check_safe_markdown(&row, "docs/adr/README.md")?;
 
     if index_path.is_file() {
         let previous = fs::read_to_string(&index_path).map_err(|error| error.to_string())?;
-        let mut content = previous.clone();
+        let mut content = String::with_capacity(previous.len() + 1 + row.len());
+        content.push_str(&previous);
         if !content.ends_with('\n') {
             content.push('\n');
         }
@@ -323,9 +439,10 @@ fn plan_adr_index(
             "append".into(),
         ))
     } else {
-        let content = format!(
-            "# Architecture decision records\n\n| # | Decisión | Estado | Fecha |\n| --- | --- | --- | --- |\n{row}"
-        );
+        const HEADER: &str = "# Architecture decision records\n\n| # | Decisión | Estado | Fecha |\n| --- | --- | --- | --- |\n";
+        let mut content = String::with_capacity(HEADER.len() + row.len());
+        content.push_str(HEADER);
+        content.push_str(&row);
         Ok((
             PlannedWrite {
                 path: index_path,
@@ -345,53 +462,33 @@ fn render_plan(
     record: Deliberation,
 ) -> String {
     let adr_line = adr_ref.unwrap_or("none");
-    let tasks = if decree.accepted_tasks.is_empty() {
-        "- Sin tareas aprobadas.".to_string()
-    } else {
-        decree
-            .accepted_tasks
-            .iter()
-            .map(|task| {
-                let deps = if task.dependencies.is_empty() {
-                    "ninguna".to_string()
-                } else {
-                    task.dependencies.join(", ")
-                };
-                format!(
-                    "- [ ] `{}` | {} | entregable: {} | deps: {} | reversible: {} | riesgo: {}/25",
-                    task.task_id,
-                    task.title,
-                    task.deliverable,
-                    deps,
-                    if task.reversible { "sí" } else { "no" },
-                    task.estimated_risk
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let amendments = if decree.applied_amendments.is_empty() {
-        "- Ninguna.".to_string()
-    } else {
-        decree
-            .applied_amendments
-            .iter()
-            .map(|item| format!("- {item}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let human_brief_section = if let Some(brief) = &decree.human_brief {
-        let mut lines = vec![
-            "## Human brief".to_string(),
-            String::new(),
-            brief.plain_summary.trim().to_string(),
-        ];
+    let est = 512
+        + decree.plan_title.len()
+        + decree.summary.len()
+        + decree.accepted_tasks.len() * 112
+        + decree.applied_amendments.len() * 48
+        + record.dissent.len() * 48;
+    let mut out = String::with_capacity(est);
+
+    let _ = write!(
+        out,
+        "---\nstatus: approved\nowner_agent: president\ncreated_at: {date}\ntrack: {}\nadr_ref: {adr_line}\nresidual_risk: {}/25\n---\n\n# {}\n\n",
+        track.as_str(),
+        decree.residual_risk_score,
+        decree.plan_title,
+    );
+
+    if let Some(brief) = &decree.human_brief {
+        out.push_str("## Human brief\n\n");
+        out.push_str(brief.plain_summary.trim());
         if !brief.top_tradeoffs.is_empty() {
-            lines.push(String::new());
-            lines.push("### Top trade-offs".to_string());
-            lines.push(String::new());
-            for item in &brief.top_tradeoffs {
-                lines.push(format!("- {item}"));
+            out.push_str("\n\n### Top trade-offs\n\n");
+            for (idx, item) in brief.top_tradeoffs.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+                out.push_str(item);
             }
         }
         if let Some(contrast) = brief
@@ -400,88 +497,158 @@ fn render_plan(
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            lines.push(String::new());
-            lines.push(format!("**Techo vs. Piso:** {contrast}"));
+            out.push_str("\n\n**Techo vs. Piso:** ");
+            out.push_str(contrast);
         }
-        lines.push(String::new());
-        lines.push(format!("**Qué decides tú:** {}", brief.what_you_decide.trim()));
+        out.push_str("\n\n**Qué decides tú:** ");
+        out.push_str(brief.what_you_decide.trim());
         if let Some(hint) = brief
             .next_level_hint
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            lines.push(format!("**Siguiente escalón:** {hint}"));
+            out.push_str("\n**Siguiente escalón:** ");
+            out.push_str(hint);
         }
-        lines.push(String::new());
-        lines.push(String::new());
-        lines.join("\n")
-    } else {
-        String::new()
-    };
-    format!(
-        "---\nstatus: approved\nowner_agent: president\ncreated_at: {date}\ntrack: {}\nadr_ref: {adr_line}\nresidual_risk: {}/25\n---\n\n# {}\n\n{human_brief_section}## Summary\n\n{}\n\n## Tasks\n\n{tasks}\n\n## Applied amendments\n\n{amendments}\n{}{}",
-        track.as_str(),
-        decree.residual_risk_score,
-        decree.plan_title,
-        decree.summary,
-        match option_lines(decree, record.chosen) {
-            menu if menu.is_empty() => menu,
-            menu => format!("\n## Options\n\n{menu}\n"),
-        },
-        match dissent_section(record.dissent) {
-            section if section.is_empty() => section,
-            section => format!("\n{}\n", section.trim_end()),
-        },
-    )
-}
-
-fn option_lines(decree: &PresidentialDecree, chosen: Option<&DecisionOption>) -> String {
-    decree
-        .options
-        .iter()
-        .flatten()
-        .map(|option| {
-            let state = match chosen {
-                Some(pick) if pick.id == option.id => "elegida",
-                Some(_) => "descartada",
-                None => "pendiente",
-            };
-            let star = if option.recommended { ", recomendada" } else { "" };
-            format!("- **{}** ({state}{star}): {} Trade-off: {}", option.id, option.label, option.tradeoff)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn dissent_section(dissent: &[String]) -> String {
-    if dissent.is_empty() {
-        return String::new();
+        out.push_str("\n\n");
     }
-    let items = dissent
-        .iter()
-        .map(|item| format!("- {item}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("## Dissent\n\n{items}\n\n")
+
+    out.push_str("## Summary\n\n");
+    out.push_str(&decree.summary);
+    out.push_str("\n\n## Tasks\n\n");
+    if decree.accepted_tasks.is_empty() {
+        out.push_str("- Sin tareas aprobadas.");
+    } else {
+        for (idx, task) in decree.accepted_tasks.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let _ = write!(
+                out,
+                "- [ ] `{}` | {} | entregable: {} | deps: ",
+                task.task_id, task.title, task.deliverable
+            );
+            if task.dependencies.is_empty() {
+                out.push_str("ninguna");
+            } else {
+                for (d_idx, dep) in task.dependencies.iter().enumerate() {
+                    if d_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(dep);
+                }
+            }
+            let _ = write!(
+                out,
+                " | reversible: {} | riesgo: {}/25",
+                if task.reversible { "sí" } else { "no" },
+                task.estimated_risk
+            );
+        }
+    }
+
+    out.push_str("\n\n## Applied amendments\n\n");
+    if decree.applied_amendments.is_empty() {
+        out.push_str("- Ninguna.");
+    } else {
+        for (idx, item) in decree.applied_amendments.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str("- ");
+            out.push_str(item);
+        }
+    }
+    out.push('\n');
+
+    if let Some(opts) = &decree.options {
+        if !opts.is_empty() {
+            out.push_str("\n## Options\n\n");
+            write_option_lines(&mut out, decree, record.chosen, false);
+            out.push('\n');
+        }
+    }
+
+    if !record.dissent.is_empty() {
+        out.push_str("\n## Dissent\n\n");
+        for (idx, item) in record.dissent.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str("- ");
+            out.push_str(item);
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+fn write_option_lines(
+    out: &mut String,
+    decree: &PresidentialDecree,
+    chosen: Option<&DecisionOption>,
+    leading_newline: bool,
+) {
+    let Some(opts) = &decree.options else {
+        return;
+    };
+    if opts.is_empty() {
+        return;
+    }
+    if leading_newline {
+        out.push('\n');
+    }
+    for (idx, option) in opts.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let state = match chosen {
+            Some(pick) if pick.id == option.id => "elegida",
+            Some(_) => "descartada",
+            None => "pendiente",
+        };
+        let star = if option.recommended == Some(true) {
+            ", recomendada"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "- **{}** ({state}{star}): {} Trade-off: {}",
+            option.id, option.label, option.tradeoff
+        );
+    }
 }
 
 fn plan_incremental(
+    project_root: &Path,
     target: PathBuf,
     title: &str,
     update: &str,
     date: &str,
     adr_ref: Option<&str>,
 ) -> Result<(PlannedWrite, String), String> {
-    let ref_note = adr_ref
-        .map(|adr| format!(" (`{adr}`)"))
-        .unwrap_or_default();
-    let patch_block = format!("\n## Update {date}{ref_note}\n\n{update}\n");
+    reject_symlinks_under(project_root, &target)?;
+    let mut patch_block =
+        String::with_capacity(24 + date.len() + adr_ref.map_or(0, |a| a.len() + 5) + update.len());
+    patch_block.push_str("\n## Update ");
+    patch_block.push_str(date);
+    if let Some(adr) = adr_ref {
+        patch_block.push_str(" (`");
+        patch_block.push_str(adr);
+        patch_block.push_str("`)");
+    }
+    patch_block.push_str("\n\n");
+    patch_block.push_str(update);
+    patch_block.push('\n');
     check_safe_markdown(&patch_block, &target.to_string_lossy())?;
 
     if target.is_file() {
         let previous = fs::read_to_string(&target).map_err(|error| error.to_string())?;
-        let mut content = previous.clone();
+        let mut content = String::with_capacity(previous.len() + 1 + patch_block.len());
+        content.push_str(&previous);
         if !content.ends_with('\n') {
             content.push('\n');
         }
@@ -495,7 +662,11 @@ fn plan_incremental(
             "append".into(),
         ))
     } else {
-        let content = format!("# {title}\n{patch_block}");
+        let mut content = String::with_capacity(title.len() + 3 + patch_block.len());
+        content.push_str("# ");
+        content.push_str(title);
+        content.push('\n');
+        content.push_str(&patch_block);
         Ok((
             PlannedWrite {
                 path: target,
@@ -565,21 +736,31 @@ fn check_safe_markdown(content: &str, path: &str) -> Result<(), String> {
 }
 
 fn sanitize_slug(raw: &str) -> Result<String, String> {
-    let slug = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>();
-    let collapsed = slug
-        .split('-')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    if collapsed.is_empty() {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len().min(MAX_SLUG_LEN));
+    let mut pending_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                // El guion solo cabe si detrás cabe al menos un carácter: nunca termina en '-'.
+                if out.len() + 2 > MAX_SLUG_LEN {
+                    break;
+                }
+                out.push('-');
+            }
+            if out.len() >= MAX_SLUG_LEN {
+                break;
+            }
+            out.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else if !out.is_empty() {
+            pending_dash = true;
+        }
+    }
+    if out.is_empty() {
         return Err("Slug inválido para documento promulgado".into());
     }
-    Ok(collapsed)
+    Ok(out)
 }
 
 fn next_sequence(dir: &Path, digits: usize) -> usize {
@@ -723,5 +904,58 @@ mod tests {
 
         let missing = empty.path.join("does-not-exist");
         assert_eq!(next_sequence(&missing, 3), 1);
+    }
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::{sanitize_slug, MAX_SLUG_LEN};
+
+    /// Copia literal del `sanitize_slug` previo a la v2 (sin tope de longitud).
+    fn original(raw: &str) -> Result<String, String> {
+        let slug = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>();
+        let collapsed = slug
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if collapsed.is_empty() {
+            return Err("Slug inválido para documento promulgado".into());
+        }
+        Ok(collapsed)
+    }
+
+    #[test]
+    fn truncation_never_leaves_a_trailing_dash() {
+        for len in [126usize, 127, 128, 129] {
+            let raw = format!("{} b c", "a".repeat(len));
+            let got = sanitize_slug(&raw).unwrap();
+            assert!(got.len() <= MAX_SLUG_LEN && !got.ends_with('-'), "{len}: {got}");
+        }
+    }
+
+    #[test]
+    fn matches_original_whenever_the_result_fits() {
+        const P: &[&str] = &["a", "Z", "9", " ", "-", "--", "_", "/", "..", "ñ", "🦀", "\t", "x y"];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x % 60) as usize;
+            let raw: String = (0..n).map(|i| P[((x >> (i % 50)) as usize + i) % P.len()]).collect();
+            let want = original(&raw);
+            let got = sanitize_slug(&raw);
+            match &want {
+                Ok(w) if w.len() <= MAX_SLUG_LEN => assert_eq!(&got, &want, "{raw:?}"),
+                Ok(_) => assert!(got.as_ref().is_ok_and(|g| g.len() <= MAX_SLUG_LEN && !g.ends_with('-'))),
+                Err(_) => assert!(got.is_err(), "{raw:?}"),
+            }
+        }
     }
 }

@@ -85,6 +85,10 @@ fn execute() -> Result<i32, String> {
         return run_telemetry(&args[1..]);
     }
 
+    if command == "lesson" {
+        return run_lesson(&args[1..]);
+    }
+
     if command == "rules" {
         return run_rules(&args[1..]);
     }
@@ -209,6 +213,65 @@ fn run_darwin(args: &[String]) -> Result<i32, String> {
     };
     println!("{out}");
     Ok(code)
+}
+
+fn run_lesson(args: &[String]) -> Result<i32, String> {
+    use darwin_core::lessons::{now_epoch_secs, LessonStatus, LessonStore, SignatureKind, LESSONS_ENV};
+
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .ok_or("Uso: parlamento lesson <add|list|confirm|dismiss|purge> ...")?;
+    let store = LessonStore::open_from_env()
+        .map_err(|f| f.to_json().to_string())?
+        .ok_or_else(|| format!("Configura {LESSONS_ENV} apuntando a un archivo JSONL fuera de Git."))?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+
+    let value = match sub {
+        "list" => serde_json::to_value(store.list().map_err(|f| f.to_json().to_string())?),
+        "add" => {
+            let kind_raw = args
+                .get(1)
+                .ok_or("Uso: parlamento lesson add <path_glob|topic|command|error_regex> <pattern> <remedy>")?;
+            let pattern = args
+                .get(2)
+                .ok_or("Uso: parlamento lesson add <kind> <pattern> <remedy>")?;
+            let remedy = args
+                .get(3)
+                .ok_or("Uso: parlamento lesson add <kind> <pattern> <remedy>")?;
+            let kind = match kind_raw.as_str() {
+                "path_glob" => SignatureKind::PathGlob,
+                "topic" => SignatureKind::Topic,
+                "command" => SignatureKind::Command,
+                "error_regex" => SignatureKind::ErrorRegex,
+                _ => return Err(format!("Tipo de firma invalido: {kind_raw}")),
+            };
+            let lesson = store
+                .add(&cwd, LessonStatus::Active, kind, pattern, remedy, now_epoch_secs())
+                .map_err(|f| f.to_json().to_string())?;
+            serde_json::to_value(lesson)
+        }
+        "confirm" => {
+            let id = args.get(1).ok_or("Uso: parlamento lesson confirm <id>")?;
+            serde_json::to_value(store.confirm(id).map_err(|f| f.to_json().to_string())?)
+        }
+        "dismiss" => {
+            let id = args.get(1).ok_or("Uso: parlamento lesson dismiss <id>")?;
+            serde_json::to_value(store.dismiss(id).map_err(|f| f.to_json().to_string())?)
+        }
+        "purge" => serde_json::to_value(
+            store
+                .purge(now_epoch_secs())
+                .map_err(|f| f.to_json().to_string())?,
+        ),
+        _ => return Err(format!("Subcomando desconocido en lesson: {sub}")),
+    }
+    .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+    );
+    Ok(0)
 }
 
 fn run_telemetry(args: &[String]) -> Result<i32, String> {

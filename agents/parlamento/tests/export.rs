@@ -141,3 +141,29 @@ parlamento-guard = { path = "../parlamento-guard" }
     let _ = fs::remove_dir_all(repo);
     let _ = fs::remove_dir_all(out);
 }
+
+#[test]
+fn hard_exclusion_handles_non_ascii_names_without_panicking() {
+    // Regresión: el corte por índice de bytes en `&str` entraba en pánico con `ñpem`.
+    for name in ["ñpem", "año.pem", "ñ", "é.env.x", "docs/ñkey"] {
+        let _ = is_hard_excluded(name);
+    }
+    assert!(is_hard_excluded("año.PEM"));
+    assert!(!is_hard_excluded("ñpem"));
+}
+
+#[test]
+fn hard_exclusion_is_segment_based_and_case_insensitive() {
+    for blocked in [
+        "docs/a.md", "DOCS/a.md", "x/Docs/a.md", "docs\\a.md", "./docs/a.md", "a/target/b", "logs/x",
+        ".parlamento/graph/n.toml", ".PARLAMENTO/Holdout/x", "a/.runs/s", "node_modules/p",
+        // Cierre por exceso deliberado: un archivo con ese nombre exacto también se excluye.
+        "docs", "a/logs", "target/",
+        "x/.ENV", ".env.local", "k.PEM", "id_rsa", "a/AGENTS.md",
+    ] {
+        assert!(is_hard_excluded(blocked), "debió excluir {blocked}");
+    }
+    for allowed in ["documents/a.md", "mydocs/a.md", "a/logsx", "targets/x", ".env.example", "src/lib.rs", "docs.md"] {
+        assert!(!is_hard_excluded(allowed), "no debió excluir {allowed}");
+    }
+}
