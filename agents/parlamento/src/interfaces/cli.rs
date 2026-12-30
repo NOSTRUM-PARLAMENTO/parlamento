@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::core::chambers::{Committee, Track};
 use crate::core::evals::{TrackFit, UsedModel, UserFeedback};
-use crate::engine::graph_ops;
+use crate::engine::{acta, graph_ops};
 use crate::interfaces::{agentic, cervantes, darwin, mcp};
 use crate::interfaces::service::{
     self, build_feedback, close_session, guard_session, guard_standalone, load_session,
@@ -162,6 +162,10 @@ fn execute() -> Result<i32, String> {
         return run_check(&args[1..]);
     }
 
+    if command == "prove" {
+        return run_prove(&args[1..]);
+    }
+
     if command == "init" {
         return run_init(&args[1..]);
     }
@@ -208,6 +212,7 @@ parlamento adr <migrate|render <id>> [proyecto]
 parlamento rules build [proyecto]
 parlamento init --graph [proyecto]
 parlamento check [proyecto] [--paths a,b]
+parlamento prove [proyecto] [--force] [--json]   (el único comando de prueba: una línea)
 parlamento cervantes <check <archivo|--commit-msg <msg>>|hook|rewrite <archivo> [--backend claude|cursor] [--apply]|install-hooks [--bin <ruta>] [--dry-run]>
 parlamento evals report [--project <ruta|hash>] [--file <ruta-evals.jsonl>]
 parlamento telemetry <status|on|off|show|export|purge>
@@ -589,6 +594,27 @@ fn run_check(args: &[String]) -> Result<i32, String> {
         }
         Ok(1)
     }
+}
+
+fn run_prove(args: &[String]) -> Result<i32, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut project: Option<&Path> = None;
+    let (mut force, mut as_json) = (false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--json" => as_json = true,
+            other if !other.starts_with("--") && project.is_none() => project = Some(Path::new(other)),
+            other => return Err(format!("E_USAGE: opción desconocida en prove: {other}")),
+        }
+    }
+    let acta = acta::prove(project.unwrap_or(&cwd), force)?;
+    if as_json {
+        print_json(&acta)?;
+    } else {
+        println!("{}", acta.line);
+    }
+    Ok(if acta.ok { 0 } else { 1 })
 }
 
 fn run_start(args: &[String]) -> Result<i32, String> {

@@ -90,6 +90,7 @@ fn mcp_handshake_lists_all_parlamento_tools() {
             "darwin",
             "parlamento_context",
             "parlamento_check",
+            "parlamento_prove",
             "parlamento_census",
             "parlamento_expand",
             "cervantes_check",

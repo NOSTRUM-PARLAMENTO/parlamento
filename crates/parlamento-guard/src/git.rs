@@ -108,6 +108,19 @@ pub fn full_tree_fingerprint(root: &Path) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Blobs de un árbol (`git ls-tree -r`) como `(ruta, oid)`, en el orden de git.
+pub fn tree_entries(root: &Path, tree: &str) -> Result<Vec<(String, String)>, String> {
+    let raw = run_git(root, &["ls-tree", "-r", "-z", tree], None, &[])?;
+    Ok(raw
+        .split('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let oid = meta.split_whitespace().nth(2)?;
+            Some((path.to_string(), oid.to_string()))
+        })
+        .collect())
+}
+
 /// Resuelve `<git-common-dir>` absoluto compartido por el repo y todos sus worktrees.
 pub fn git_common_dir(root: &Path) -> Result<PathBuf, String> {
     let raw = run_git(

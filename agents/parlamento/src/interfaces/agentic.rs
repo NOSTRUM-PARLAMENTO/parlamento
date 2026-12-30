@@ -98,8 +98,13 @@ pub fn manifest(tools: &Value) -> String {
     let head = &head[..head.len() - 1];
     let rest = &body.to_string()[1..];
     let hash = &sha256_hex(format!("{head},{rest}").as_bytes())[..12];
-    let draft = format!("{head},\"h\":\"{hash}\",\"tok\":0000,{rest}");
-    format!("{head},\"h\":\"{hash}\",\"tok\":{},{rest}", draft.len().div_ceil(4))
+    // `tok` cuenta su propio texto: punto fijo sobre la cantidad de dígitos.
+    let base = format!("{head},\"h\":\"{hash}\",\"tok\":,{rest}").len();
+    let mut tok = base.div_ceil(4);
+    while (base + tok.to_string().len()).div_ceil(4) != tok {
+        tok = (base + tok.to_string().len()).div_ceil(4);
+    }
+    format!("{head},\"h\":\"{hash}\",\"tok\":{tok},{rest}")
 }
 
 // ---------------------------------------------------------------------------------------------

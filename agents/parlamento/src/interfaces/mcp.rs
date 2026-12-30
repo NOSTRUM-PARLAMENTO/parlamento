@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::core::chambers::Committee;
 use crate::core::evals::UsedModel;
 use crate::core::workflow::assert_chamber;
-use crate::engine::graph_ops;
+use crate::engine::{acta, graph_ops};
 use crate::interfaces::{agentic, cervantes, darwin, skills};
 use crate::workspace::{census, gate};
 use crate::interfaces::service::{
@@ -577,6 +577,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             let report = graph_ops::check_project(project, &paths)?;
             Ok(tool_ok(report))
         }
+        "parlamento_prove" => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let project = opt_str(args, "project_path").map(Path::new).unwrap_or(&cwd);
+            let acta = acta::prove(project, opt_bool(args, "force", false))?;
+            Ok(tool_ok(acta))
+        }
         "cervantes_check" => {
             let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
             let project = opt_str(args, "project_path").map(Path::new).unwrap_or(&cwd);
@@ -936,6 +942,23 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Rutas modificadas opcionales."
+                    }
+                }
+            }
+        },
+        {
+            "name": "parlamento_prove",
+            "description": "El único comando de prueba (Acta). Corre en orden fijo los pasos de .parlamento/prove.toml, se detiene en el primer fallo y devuelve `line`: una línea PASS/FAIL, y en FAIL `archivo:línea` de cada fallo y la ruta del log. Lo que no cambió queda sellado y no se repite; por eso volver a llamarlo sin cambios es instantáneo. Lee `line` y actúa: no abras el log salvo que `line` no baste.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Raíz del proyecto (por defecto directorio actual)."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Ignora los sellos y corre todo. Casi nunca hace falta."
                     }
                 }
             }
