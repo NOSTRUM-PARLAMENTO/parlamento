@@ -103,24 +103,6 @@ impl ::std::convert::AsRef<BudgetReview> for BudgetReview {
 
 #[derive(Debug, Clone, Default, BamlEncode, BamlDecode, Serialize, Deserialize)]
 #[serde(crate = "::baml::__internal::serde")]
-pub struct CapabilityCatalog {
-    pub skills: Vec<SkillPackage>,
-    pub protocols: Vec<ProtocolEndpoint>,
-}
-
-
-
-impl ::std::convert::AsRef<CapabilityCatalog> for CapabilityCatalog {
-    fn as_ref(&self) -> &CapabilityCatalog {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlEncode, BamlDecode, Serialize, Deserialize)]
-#[serde(crate = "::baml::__internal::serde")]
 pub struct CervantesRewrite {
     pub rewritten_markdown: String,
     pub changes_summary: Vec<String>,
@@ -250,27 +232,6 @@ impl ::std::convert::AsRef<PresidentialDecree> for PresidentialDecree {
 
 #[derive(Debug, Clone, Default, BamlEncode, BamlDecode, Serialize, Deserialize)]
 #[serde(crate = "::baml::__internal::serde")]
-pub struct ProtocolEndpoint {
-    pub kind: String,
-    pub name: String,
-    pub roles: Vec<String>,
-    pub enabled: bool,
-    pub locator: String,
-}
-
-
-
-impl ::std::convert::AsRef<ProtocolEndpoint> for ProtocolEndpoint {
-    fn as_ref(&self) -> &ProtocolEndpoint {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlEncode, BamlDecode, Serialize, Deserialize)]
-#[serde(crate = "::baml::__internal::serde")]
 pub struct RiskObjection {
     pub task_id: String,
     pub probability: i64,
@@ -306,28 +267,6 @@ pub struct SenateReview {
 
 impl ::std::convert::AsRef<SenateReview> for SenateReview {
     fn as_ref(&self) -> &SenateReview {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlEncode, BamlDecode, Serialize, Deserialize)]
-#[serde(crate = "::baml::__internal::serde")]
-pub struct SkillPackage {
-    pub name: String,
-    pub roles: Vec<String>,
-    pub defaults: Vec<String>,
-    pub origin: String,
-    pub source: String,
-    pub scripts: bool,
-}
-
-
-
-impl ::std::convert::AsRef<SkillPackage> for SkillPackage {
-    fn as_ref(&self) -> &SkillPackage {
         self
     }
 }

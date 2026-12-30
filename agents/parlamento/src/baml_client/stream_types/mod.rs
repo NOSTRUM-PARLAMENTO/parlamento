@@ -30,8 +30,6 @@ pub enum StreamTypes {
 
     BudgetReview(BudgetReview),
 
-    CapabilityCatalog(CapabilityCatalog),
-
     CervantesRewrite(CervantesRewrite),
 
     DecisionOption(DecisionOption),
@@ -44,13 +42,9 @@ pub enum StreamTypes {
 
     PresidentialDecree(PresidentialDecree),
 
-    ProtocolEndpoint(ProtocolEndpoint),
-
     RiskObjection(RiskObjection),
 
     SenateReview(SenateReview),
-
-    SkillPackage(SkillPackage),
 
     TaskProposal(TaskProposal),
 
@@ -73,8 +67,6 @@ impl baml::KnownTypes for StreamTypes {
 
             StreamTypes::BudgetReview(_) => "BudgetReview",
 
-            StreamTypes::CapabilityCatalog(_) => "CapabilityCatalog",
-
             StreamTypes::CervantesRewrite(_) => "CervantesRewrite",
 
             StreamTypes::DecisionOption(_) => "DecisionOption",
@@ -87,13 +79,9 @@ impl baml::KnownTypes for StreamTypes {
 
             StreamTypes::PresidentialDecree(_) => "PresidentialDecree",
 
-            StreamTypes::ProtocolEndpoint(_) => "ProtocolEndpoint",
-
             StreamTypes::RiskObjection(_) => "RiskObjection",
 
             StreamTypes::SenateReview(_) => "SenateReview",
-
-            StreamTypes::SkillPackage(_) => "SkillPackage",
 
             StreamTypes::TaskProposal(_) => "TaskProposal",
 

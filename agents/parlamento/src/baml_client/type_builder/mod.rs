@@ -85,15 +85,6 @@ impl TypeBuilder {
     }
 
 
-    /// Access the `CapabilityCatalog` class builder.
-    pub fn CapabilityCatalog(&self) -> CapabilityCatalogClassBuilder {
-        CapabilityCatalogClassBuilder::new(
-            self.inner.get_class("CapabilityCatalog")
-                .expect("class CapabilityCatalog is defined in schema")
-        )
-    }
-
-
     /// Access the `CervantesRewrite` class builder.
     pub fn CervantesRewrite(&self) -> CervantesRewriteClassBuilder {
         CervantesRewriteClassBuilder::new(
@@ -148,15 +139,6 @@ impl TypeBuilder {
     }
 
 
-    /// Access the `ProtocolEndpoint` class builder.
-    pub fn ProtocolEndpoint(&self) -> ProtocolEndpointClassBuilder {
-        ProtocolEndpointClassBuilder::new(
-            self.inner.get_class("ProtocolEndpoint")
-                .expect("class ProtocolEndpoint is defined in schema")
-        )
-    }
-
-
     /// Access the `RiskObjection` class builder.
     pub fn RiskObjection(&self) -> RiskObjectionClassBuilder {
         RiskObjectionClassBuilder::new(
@@ -171,15 +153,6 @@ impl TypeBuilder {
         SenateReviewClassBuilder::new(
             self.inner.get_class("SenateReview")
                 .expect("class SenateReview is defined in schema")
-        )
-    }
-
-
-    /// Access the `SkillPackage` class builder.
-    pub fn SkillPackage(&self) -> SkillPackageClassBuilder {
-        SkillPackageClassBuilder::new(
-            self.inner.get_class("SkillPackage")
-                .expect("class SkillPackage is defined in schema")
         )
     }
 

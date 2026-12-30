@@ -34,8 +34,6 @@ pub enum Types {
 
     BudgetReview(BudgetReview),
 
-    CapabilityCatalog(CapabilityCatalog),
-
     CervantesRewrite(CervantesRewrite),
 
     DecisionOption(DecisionOption),
@@ -48,13 +46,9 @@ pub enum Types {
 
     PresidentialDecree(PresidentialDecree),
 
-    ProtocolEndpoint(ProtocolEndpoint),
-
     RiskObjection(RiskObjection),
 
     SenateReview(SenateReview),
-
-    SkillPackage(SkillPackage),
 
     TaskProposal(TaskProposal),
 
@@ -90,8 +84,6 @@ impl ::baml::KnownTypes for Types {
 
             Self::BudgetReview(_) => "BudgetReview",
 
-            Self::CapabilityCatalog(_) => "CapabilityCatalog",
-
             Self::CervantesRewrite(_) => "CervantesRewrite",
 
             Self::DecisionOption(_) => "DecisionOption",
@@ -104,13 +96,9 @@ impl ::baml::KnownTypes for Types {
 
             Self::PresidentialDecree(_) => "PresidentialDecree",
 
-            Self::ProtocolEndpoint(_) => "ProtocolEndpoint",
-
             Self::RiskObjection(_) => "RiskObjection",
 
             Self::SenateReview(_) => "SenateReview",
-
-            Self::SkillPackage(_) => "SkillPackage",
 
             Self::TaskProposal(_) => "TaskProposal",
 

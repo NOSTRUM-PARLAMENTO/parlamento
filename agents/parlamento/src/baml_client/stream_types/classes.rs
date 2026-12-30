@@ -196,33 +196,6 @@ impl ::std::convert::AsRef<BudgetReview> for BudgetReview {
 #[derive(Debug, Clone, Default, BamlDecode, Serialize)]
 
 #[serde(crate = "::baml::__internal::serde")]
-pub struct CapabilityCatalog {
-
-
-
-    pub skills: Vec<SkillPackage>,
-
-
-
-    pub protocols: Vec<ProtocolEndpoint>,
-
-
-}
-
-
-
-impl ::std::convert::AsRef<CapabilityCatalog> for CapabilityCatalog {
-    fn as_ref(&self) -> &CapabilityCatalog {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlDecode, Serialize)]
-
-#[serde(crate = "::baml::__internal::serde")]
 pub struct CervantesRewrite {
 
 
@@ -469,45 +442,6 @@ impl ::std::convert::AsRef<PresidentialDecree> for PresidentialDecree {
 #[derive(Debug, Clone, Default, BamlDecode, Serialize)]
 
 #[serde(crate = "::baml::__internal::serde")]
-pub struct ProtocolEndpoint {
-
-
-
-    pub kind: Option<String>,
-
-
-
-    pub name: Option<String>,
-
-
-
-    pub roles: Vec<String>,
-
-
-
-    pub enabled: Option<bool>,
-
-
-
-    pub locator: Option<String>,
-
-
-}
-
-
-
-impl ::std::convert::AsRef<ProtocolEndpoint> for ProtocolEndpoint {
-    fn as_ref(&self) -> &ProtocolEndpoint {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlDecode, Serialize)]
-
-#[serde(crate = "::baml::__internal::serde")]
 pub struct RiskObjection {
 
 
@@ -584,49 +518,6 @@ pub struct SenateReview {
 
 impl ::std::convert::AsRef<SenateReview> for SenateReview {
     fn as_ref(&self) -> &SenateReview {
-        self
-    }
-}
-
-
-
-
-#[derive(Debug, Clone, Default, BamlDecode, Serialize)]
-
-#[serde(crate = "::baml::__internal::serde")]
-pub struct SkillPackage {
-
-
-
-    pub name: Option<String>,
-
-
-
-    pub roles: Vec<String>,
-
-
-
-    pub defaults: Vec<String>,
-
-
-
-    pub origin: Option<String>,
-
-
-
-    pub source: Option<String>,
-
-
-
-    pub scripts: Option<bool>,
-
-
-}
-
-
-
-impl ::std::convert::AsRef<SkillPackage> for SkillPackage {
-    fn as_ref(&self) -> &SkillPackage {
         self
     }
 }

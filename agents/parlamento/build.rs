@@ -3,7 +3,7 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=baml_src/generators.baml");
     println!("cargo:rerun-if-changed=baml_src/parlamento.baml");
-    println!("cargo:rerun-if-changed=baml_src/catalog.baml");
+    println!("cargo:rerun-if-changed=baml_src/guard.baml");
     println!("cargo:rerun-if-changed=baml_src/cervantes.baml");
 
     let cli_path = if cfg!(windows) {

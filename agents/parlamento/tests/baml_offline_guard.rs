@@ -4,31 +4,41 @@ use std::path::Path;
 use darwin_core::budget::{admit, BudgetLimits};
 
 /// `Plan 031` B2-BUDGET / `Plan 036` W1-02:
-/// Every `client<llm>` declared under `agents/parlamento/baml_src/` must be `OfflineEnvelope`.
+/// Every `client<llm>` declared in any `agents/*/baml_src/` must be `OfflineEnvelope`.
+/// BAML renders prompts and parses replies; it never calls a model by itself.
 #[test]
-fn parlamento_baml_allows_only_offline_envelope_client() {
-    let baml_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("baml_src");
+fn every_baml_src_allows_only_offline_envelope_client() {
+    let agents = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("agents dir")
+        .to_path_buf();
     let mut found_offline = false;
-    for entry in fs::read_dir(&baml_dir).expect("read baml_src") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("baml") {
+    for agent in fs::read_dir(&agents).expect("read agents") {
+        let baml_dir = agent.expect("agent").path().join("baml_src");
+        if !baml_dir.is_dir() {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read baml file");
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("client<llm>") {
-                let name = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .trim_end_matches('{');
-                assert_eq!(
-                    name, "OfflineEnvelope",
-                    "forbidden client<llm> `{name}` in {}",
-                    path.display()
-                );
-                found_offline = true;
+        for entry in fs::read_dir(&baml_dir).expect("read baml_src") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("baml") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("read baml file");
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("client<llm>") {
+                    let name = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('{');
+                    assert_eq!(
+                        name, "OfflineEnvelope",
+                        "forbidden client<llm> `{name}` in {}",
+                        path.display()
+                    );
+                    found_offline = true;
+                }
             }
         }
     }
