@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::baml_client::sync_client::B;
-use crate::core::chambers::{classify_track, Chamber, ChamberSpec, ColosseumSpec, Committee, Track};
+use crate::core::chambers::{
+    classify_track, seated_spec, Chamber, ChamberSpec, ColosseumSpec, Committee, Track,
+};
 use crate::core::evals::{
     hash_project, is_sha256_hex, summarize_evals, EvalOutcome, EvalRecord, EvalReport, TrackFit,
     UsedModel, UserFeedback,
@@ -17,8 +20,11 @@ use crate::core::workflow::{
 use crate::engine::cache::{self, CachedReceipt, PrecedentEntry, ReceiptCacheKey};
 use crate::output::promulgate::{promulgate, Deliberation, PromulgationReport};
 use crate::output::receipt::{self, DecreeReceipt, ReceiptMode, RECEIPT_KEY_ENV};
+use crate::interfaces::agentic;
 use crate::security::guard::{self, finding_lines};
+use crate::security::injection::{self, Taint};
 use crate::workspace::catalog::{self, assigned_names, preamble, protocols_for, select_names};
+use crate::workspace::census::{self, Seat, SeatRequest};
 use crate::workspace::evals_store::{
     append_eval_record, build_eval_record, default_evals_path, load_preferences,
     promulgated_kinds, read_eval_records, resolve_evals_path, resolve_preferences_path,
@@ -35,6 +41,10 @@ pub struct PrepareOutput {
     pub track: Track,
     pub committee: Committee,
     pub colosseum: Option<ColosseumSpec>,
+    /// Roles de `logic-colosseum` del censo (`colosseum.blue`, `red`, `judge`, `moderator`), solo
+    /// en el Senado del Pleno. Sin ellos, el moderador usa `references/models.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colosseum_seats: Option<BTreeMap<String, Seat>>,
     pub debate_rounds_used: usize,
     pub max_debate_rounds: usize,
     pub summary_max_words: usize,
@@ -50,6 +60,18 @@ pub struct PrepareOutput {
     pub cached_receipt: Option<CachedReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relevant_precedents: Vec<PrecedentEntry>,
+    /// Carriles de confianza: `ctl` son instrucciones; `dat`, datos que nunca mandan.
+    pub lanes: Vec<Lane>,
+    /// Texto de `dat` que intenta dar órdenes a un modelo. Se reporta, no se obedece.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taint: Vec<Taint>,
+}
+
+#[derive(Serialize)]
+pub struct Lane {
+    pub lane: &'static str,
+    pub source: &'static str,
+    pub hash: String,
 }
 
 #[derive(Serialize)]
@@ -172,7 +194,10 @@ pub fn start(options: StartOptions) -> Result<Session, String> {
     let runs = options
         .runs_dir
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".runs"));
-    start_session(&options.project, &options.prompt, &runs.to_string_lossy(), rules)
+    let session = start_session(&options.project, &options.prompt, &runs.to_string_lossy(), rules)?;
+    let mic = crate::core::workflow::required_chambers(track).first().copied();
+    agentic::emit(&session, "start", mic, serde_json::json!({ "track": track.as_str() }));
+    Ok(session)
 }
 
 pub fn session_status(session: &Session) -> Result<Status, String> {
@@ -180,6 +205,50 @@ pub fn session_status(session: &Session) -> Result<Status, String> {
     let artifact = fs::read_to_string(&session.artifact_path).map_err(|error| error.to_string())?;
     let receipts = load_receipts(&session.artifact_path)?;
     Ok(status(&receipts, session.rules.track, &artifact, &task))
+}
+
+/// Fija en la sesión los asientos vigentes del censo más los que el usuario pidió para esta sesión
+/// (`seats`: rol o `all` → harness y modelo). Devuelve los avisos de familias, sin bloquear: lo
+/// que el usuario pide se usa como lo pide.
+pub fn seat_session(
+    session: &mut Session,
+    overrides: &[(String, SeatRequest)],
+) -> Result<Vec<String>, String> {
+    let (seats, warnings) = census::session_seats(overrides)?;
+    if seats.is_some() {
+        session.seats = seats;
+        save_session(session)?;
+    }
+    Ok(warnings)
+}
+
+fn colosseum_seats(session: &Session, chamber: Chamber) -> Option<BTreeMap<String, Seat>> {
+    if chamber != Chamber::Senate || !session.rules.track.activates_colosseum() {
+        return None;
+    }
+    let seats: BTreeMap<String, Seat> = session
+        .seats
+        .as_ref()?
+        .iter()
+        .filter(|(role, _)| census::COLOSSEUM_ROLES.contains(&role.as_str()))
+        .map(|(role, seat)| (role.clone(), seat.clone()))
+        .collect();
+    (!seats.is_empty()).then_some(seats)
+}
+
+/// Nombres que un revisor ciego no debe ver: los del catálogo y los de los asientos de la sesión.
+fn identity_tokens(session: &Session) -> Result<Vec<String>, String> {
+    let mut tokens = catalog::identity_tokens()?;
+    if let Some(seats) = &session.seats {
+        tokens.extend(
+            seats
+                .values()
+                .flat_map(|seat| [seat.model.clone(), seat.family.clone()]),
+        );
+        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        tokens.dedup();
+    }
+    Ok(tokens)
 }
 
 pub fn prepare(
@@ -251,7 +320,7 @@ pub fn prepare_with(
     let mut previous_json =
         serde_json::to_string(&previous).map_err(|error| error.to_string())?;
     if chamber != Chamber::LowerHouse && catalog::blind_judge()? {
-        previous_json = redact_identities(&previous_json, &catalog::identity_tokens()?);
+        previous_json = redact_identities(&previous_json, &identity_tokens(session)?);
     }
     let baml_track = session.rules.track.to_baml();
     let baml_committee = session.rules.committee.to_baml();
@@ -316,6 +385,21 @@ pub fn prepare_with(
     .map_err(|error| error.to_string())?;
 
     let skills_hash = cache::sha256_hex(skills.as_bytes());
+    let lanes = vec![
+        Lane { lane: "ctl", source: "skills", hash: skills_hash.clone() },
+        Lane { lane: "dat", source: "task", hash: digest(&task) },
+        Lane { lane: "dat", source: "artifact", hash: artifact_hash.clone() },
+        Lane { lane: "dat", source: "receipts", hash: prior.hash.clone() },
+    ];
+    let mut taint = injection::scan("task", &task);
+    taint.extend(injection::scan("artifact", &artifact));
+    taint.extend(injection::scan("receipts", &previous_json));
+    agentic::emit(
+        session,
+        "prepare",
+        Some(chamber),
+        serde_json::json!({ "chamber": chamber.as_str(), "taint": taint.len() }),
+    );
     let _ = fs::write(
         prompts_dir.join(format!("{}.skills_hash", chamber.as_str())),
         &skills_hash,
@@ -339,10 +423,11 @@ pub fn prepare_with(
         .unwrap_or_default();
 
     Ok(PrepareOutput {
-        chamber: chamber_spec(chamber)?,
+        chamber: seated_spec(chamber, session.seats.as_ref())?,
         track: session.rules.track,
         committee: session.rules.committee,
         colosseum: session.rules.track.colosseum_spec(),
+        colosseum_seats: colosseum_seats(session, chamber),
         debate_rounds_used: prior.debate_rounds_used,
         max_debate_rounds: session.rules.max_debate_rounds,
         summary_max_words: session.rules.max_words,
@@ -356,6 +441,8 @@ pub fn prepare_with(
         request: body,
         cached_receipt,
         relevant_precedents,
+        lanes,
+        taint,
     })
 }
 
@@ -415,6 +502,12 @@ pub fn grill(
         session.grill = Some(Grill::Answered { answers_hash: digest(&brief) });
         save_session(session)?;
     }
+    agentic::emit(
+        session,
+        "grill",
+        Some(Chamber::LowerHouse),
+        serde_json::json!({ "pending": pending.len() }),
+    );
     Ok(GrillOutput { required, pending, grill: session.grill.clone() })
 }
 
@@ -444,6 +537,19 @@ pub fn accept_raw(
     let mut receipts = load_receipts(&session.artifact_path)?;
     let track = session.rules.track;
     let max_words = session.rules.max_words;
+    let before = status(&receipts, track, &artifact, &task);
+    let key = agentic::idem_key(chamber, raw, &digest(&artifact), &digest(&task));
+    let marker = agentic::idem_path(session, &key);
+    let since = fs::read_to_string(&marker).ok().and_then(|n| n.trim().parse::<usize>().ok());
+    if since == Some(receipts.len()) {
+        let mut same = before;
+        same.warnings.push(format!(
+            "idem {}: esta respuesta ya se aceptó; no se creó otro recibo.",
+            &key[..12]
+        ));
+        agentic::emit(session, "accept.dup", same.pending.first().copied(), serde_json::json!({ "chamber": chamber.as_str() }));
+        return Ok(same);
+    }
 
     record_attempt(session, chamber)?;
 
@@ -452,28 +558,32 @@ pub fn accept_raw(
             Ok(parsed) => accept_lower_house(&parsed, track, max_words, &artifact, &task, &receipts),
             Err(error) => {
                 record_parse_failure(session, chamber)?;
-                return Err(error.to_string());
+                agentic::emit(session, "accept.parse_error", Some(chamber), serde_json::json!({ "chamber": chamber.as_str() }));
+                return Err(format!("E_PARSE: {error}"));
             }
         },
         Chamber::Senate => match B.AuditBill.parse(raw) {
             Ok(parsed) => accept_senate(&parsed, track, max_words, &artifact, &task, &receipts),
             Err(error) => {
                 record_parse_failure(session, chamber)?;
-                return Err(error.to_string());
+                agentic::emit(session, "accept.parse_error", Some(chamber), serde_json::json!({ "chamber": chamber.as_str() }));
+                return Err(format!("E_PARSE: {error}"));
             }
         },
         Chamber::Budget => match B.ReviewBudget.parse(raw) {
             Ok(parsed) => accept_budget(&parsed, track, max_words, &artifact, &task, &receipts),
             Err(error) => {
                 record_parse_failure(session, chamber)?;
-                return Err(error.to_string());
+                agentic::emit(session, "accept.parse_error", Some(chamber), serde_json::json!({ "chamber": chamber.as_str() }));
+                return Err(format!("E_PARSE: {error}"));
             }
         },
         Chamber::President => match B.PromulgateDecree.parse(raw) {
             Ok(parsed) => accept_president(&parsed, track, max_words, &artifact, &task, &receipts),
             Err(error) => {
                 record_parse_failure(session, chamber)?;
-                return Err(error.to_string());
+                agentic::emit(session, "accept.parse_error", Some(chamber), serde_json::json!({ "chamber": chamber.as_str() }));
+                return Err(format!("E_PARSE: {error}"));
             }
         },
         Chamber::Guard => unreachable!(),
@@ -483,7 +593,8 @@ pub fn accept_raw(
         Ok(receipt) => receipt,
         Err(error) => {
             record_rule_rejection(session, chamber, &error)?;
-            return Err(error);
+            agentic::emit(session, "accept.rejected", Some(chamber), serde_json::json!({ "chamber": chamber.as_str() }));
+            return Err(if error.starts_with("E_") { error } else { format!("E_RULE: {error}") });
         }
     };
 
@@ -513,10 +624,20 @@ pub fn accept_raw(
         };
         let _ = cache::store_receipt(&cache_dir, cached);
     }
+    let verdict = receipt.verdict.clone();
     receipts.push(receipt);
     save_receipts(&session.artifact_path, &receipts)?;
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent).and_then(|()| fs::write(&marker, receipts.len().to_string()));
+    }
     let next = status(&receipts, track, &artifact, &task);
     update_state(session, &next_state(&next))?;
+    agentic::emit(
+        session,
+        "accept",
+        next.pending.first().copied(),
+        serde_json::json!({ "chamber": chamber.as_str(), "verdict": verdict }),
+    );
     Ok(next)
 }
 
@@ -556,6 +677,12 @@ pub fn guard_session(session: &mut Session) -> Result<GuardSessionOutput, String
     save_receipts(&session.artifact_path, &receipts)?;
     let next = status(&receipts, session.rules.track, &artifact, &task);
     update_state(session, &next_state(&next))?;
+    agentic::emit(
+        session,
+        "guard",
+        next.pending.first().copied(),
+        serde_json::json!({ "chamber": "guard", "verdict": report.verdict.to_string(), "findings": lines.len() }),
+    );
     if !lines.is_empty() {
         let record = build_eval_record(
             session,
@@ -651,6 +778,7 @@ pub fn promulgate_session(
     let evals_path = resolve_evals_path(Path::new(&session.directory));
     append_eval_record(&evals_path, &record)?;
     crate::workspace::telemetry::record_session(&record);
+    agentic::emit(session, if dry_run { "promulgate.dry_run" } else { "promulgate" }, None, serde_json::json!({ "files": report.files.len() }));
     Ok(report)
 }
 
@@ -708,6 +836,7 @@ pub fn close_session(
     append_eval_record(&evals_path, &record)?;
     crate::workspace::telemetry::record_session(&record);
     update_state(session, "aborted")?;
+    agentic::emit(session, "close", None, serde_json::json!({}));
     Ok(record)
 }
 

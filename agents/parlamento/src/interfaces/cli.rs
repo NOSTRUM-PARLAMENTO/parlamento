@@ -1,16 +1,18 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::core::chambers::{Committee, Track};
 use crate::core::evals::{TrackFit, UsedModel, UserFeedback};
 use crate::engine::graph_ops;
-use crate::interfaces::{cervantes, darwin, mcp};
+use crate::interfaces::{agentic, cervantes, darwin, mcp};
 use crate::interfaces::service::{
     self, build_feedback, close_session, guard_session, guard_standalone, load_session,
     parse_track_fit, prepare, promulgate_session, session_status, today_utc_date, GuardOutput,
     StartOptions,
 };
-use crate::workspace::catalog;
+use crate::workspace::{catalog, census, gate};
 use crate::workspace::project::Session;
 
 pub fn run() -> i32 {
@@ -20,21 +22,83 @@ pub fn run() -> i32 {
     match execute() {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("{message}");
-            1
+            let (fault, exit) = agentic::fault(&message);
+            eprintln!("{fault}");
+            exit
         }
     }
 }
 
+/// `--budget N`: tope de tokens de la salida JSON, para todo el comando.
+static BUDGET: OnceLock<usize> = OnceLock::new();
+
+/// Salida JSON: legible sin presupuesto; compacta y plegada con `--budget`.
+fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+    let value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+    match BUDGET.get() {
+        Some(budget) => println!("{}", agentic::fold(&value, *budget)?),
+        None => println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        ),
+    }
+    Ok(())
+}
+
+fn take_budget(args: &mut Vec<String>) -> Result<(), String> {
+    let Some(index) = args.iter().position(|arg| arg == "--budget") else {
+        return Ok(());
+    };
+    let raw = args
+        .get(index + 1)
+        .ok_or("E_USAGE: falta el número tras --budget")?;
+    let budget = raw
+        .parse::<usize>()
+        .map_err(|_| format!("E_USAGE: --budget espera un entero, recibido: {raw}"))?;
+    args.drain(index..=index + 1);
+    let _ = BUDGET.set(budget);
+    Ok(())
+}
+
 fn execute() -> Result<i32, String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    take_budget(&mut args)?;
     let publish = args.iter().any(|arg| arg == "--publish");
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
     let command = args.first().cloned().unwrap_or_default();
 
-    if command.is_empty() || command == "--help" || command == "help" {
+    if command.is_empty() || command == "manifest" {
+        let manifest = agentic::manifest(&mcp::tool_definitions());
+        match BUDGET.get() {
+            Some(_) => print_json(
+                &serde_json::from_str::<serde_json::Value>(&manifest).map_err(|e| e.to_string())?,
+            )?,
+            None => println!("{manifest}"),
+        }
+        return Ok(0);
+    }
+
+    if command == "--help" || command == "help" {
         print_help();
         return Ok(0);
+    }
+
+    if command == "gate" {
+        return run_gate(&args[1..]);
+    }
+
+    if command == "expand" {
+        let reference = args.get(1).ok_or("E_USAGE: parlamento expand @<vista>#/puntero")?;
+        print_json(&agentic::expand(reference)?)?;
+        return Ok(0);
+    }
+
+    if command == "floor" {
+        return run_floor(&args[1..]);
+    }
+
+    if command == "watch" {
+        return run_watch(&args[1..]);
     }
 
     if command == "mcp" {
@@ -50,10 +114,7 @@ fn execute() -> Result<i32, String> {
         let repo = catalog::find_repo(&cwd)?;
         let destination = repo.join("agents").join("parlamento").join(".skills");
         let report = catalog::install(&repo, &destination)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
-        );
+        print_json(&report)?;
         return Ok(0);
     }
 
@@ -85,6 +146,10 @@ fn execute() -> Result<i32, String> {
         return run_telemetry(&args[1..]);
     }
 
+    if command == "census" || command == "censo" {
+        return run_census(&args[1..]);
+    }
+
     if command == "lesson" {
         return run_lesson(&args[1..]);
     }
@@ -112,7 +177,7 @@ fn execute() -> Result<i32, String> {
             std::path::Path::new(path),
             key.as_deref().map(str::as_bytes),
         )?;
-        println!("{}", serde_json::to_string(&verified).map_err(|error| error.to_string())?);
+        print_json(&verified)?;
         return Ok(0);
     }
 
@@ -125,8 +190,10 @@ fn execute() -> Result<i32, String> {
 
 fn print_help() {
     println!(
-        "parlamento mcp\n\
-parlamento start <proyecto> \"<petición>\" [--fast-track|--urgent|--plenary|--committee tech|strategy|ui|writing] [--high-risk] [--irreversible]\n\
+        "{}\n\
+Sin argumentos, `parlamento` imprime el manifiesto JSON para agentes. Esta ayuda es para humanos.\n\n\
+parlamento mcp\n\
+parlamento start <proyecto> \"<petición>\" [--fast-track|--urgent|--plenary|--committee tech|strategy|ui|writing] [--high-risk] [--irreversible] [--seat <rol|all>=<harness>:<modelo>[:<familia>]]\n\
 parlamento install\n\
 parlamento guard <directorio> [--publish]\n\
 parlamento session <carpeta> grill [--objetivo \"..\"] [--intocable \"..\"] [--libre \"..\"] [--vara \"..\"] [--entrega \"..\"] [--skip \"<motivo>\"]\n\
@@ -144,8 +211,17 @@ parlamento check [proyecto] [--paths a,b]
 parlamento cervantes <check <archivo|--commit-msg <msg>>|hook|rewrite <archivo> [--backend claude|cursor] [--apply]|install-hooks [--bin <ruta>] [--dry-run]>
 parlamento evals report [--project <ruta|hash>] [--file <ruta-evals.jsonl>]
 parlamento telemetry <status|on|off|show|export|purge>
+parlamento census [status|scan|adopt|show|decline|reset] [--code <código>] [--json]
+parlamento census seat <rol|colosseum|all> <harness> <modelo> [--family <familia>]
+parlamento census unseat <rol|colosseum|all>
+parlamento gate [list|deny <id>]   (solo el humano, en su terminal)
+parlamento floor <carpeta> [--follow] [--seat <cámara>]
+parlamento watch <carpeta> [--once]
+parlamento expand @<vista>#/puntero
+parlamento [cualquier comando] --budget <tokens>
 parlamento verify-receipt <carpeta-de-sesión>/decree.receipt.json
-parlamento export <repo> --out <dir> [--dry-run] [--receipt <ruta>] [--manifest <ruta>]"
+parlamento export <repo> --out <dir> [--dry-run] [--receipt <ruta>] [--manifest <ruta>]",
+        agentic::HELLO
     );
 }
 
@@ -190,10 +266,7 @@ fn run_export_cmd(args: &[String], dry_run: bool) -> Result<i32, String> {
         receipt_path,
         manifest_path,
     })?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
+    print_json(&report)?;
     Ok(0)
 }
 
@@ -267,11 +340,144 @@ fn run_lesson(args: &[String]) -> Result<i32, String> {
         _ => return Err(format!("Subcomando desconocido en lesson: {sub}")),
     }
     .map_err(|e| e.to_string())?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-    );
+    print_json(&value)?;
     Ok(0)
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Pregunta en la terminal. Sin terminal (o sin respuesta afirmativa) es un no: nunca se asume
+/// permiso.
+fn ask_permission(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    if !interactive() {
+        return false;
+    }
+    eprint!("{question} [s/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_lowercase().as_str(), "s" | "si" | "sí" | "y" | "yes")
+}
+
+fn print_notice() {
+    let notice = census::notice();
+    eprintln!("El censo inspecciona esta máquina:");
+    for key in ["reads", "never"] {
+        for line in notice[key].as_array().into_iter().flatten() {
+            eprintln!("  - {}", line.as_str().unwrap_or_default());
+        }
+    }
+    eprintln!("  - escribe {}", notice["writes"].as_str().unwrap_or_default());
+}
+
+/// Permiso para una operación del censo: el humano en su terminal o, sin terminal, un código de
+/// `parlamento gate`. Sin ninguno de los dos devuelve E_CONSENT y no se toca nada.
+fn census_permission(op: &str, question: &str, code: Option<&str>) -> Result<(), String> {
+    if code.is_none() && interactive() {
+        return if ask_permission(question) {
+            Ok(())
+        } else {
+            Err(format!("E_CONSENT: el humano no autorizó `{op}`."))
+        };
+    }
+    gate::check(op, code, census::notice())
+}
+
+fn run_census(args: &[String]) -> Result<i32, String> {
+    let as_json = args.iter().any(|arg| arg == "--json");
+    let mut family = None;
+    let mut code = None;
+    let mut positionals = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => {}
+            "--yes" | "-y" => {
+                return Err("E_CONSENT: --yes ya no existe; el permiso lo da el humano en su terminal o con `parlamento gate`.".into());
+            }
+            "--family" => {
+                index += 1;
+                family = Some(args.get(index).ok_or("Falta la familia tras --family")?.clone());
+            }
+            "--code" => {
+                index += 1;
+                code = Some(args.get(index).ok_or("Falta el código tras --code")?.clone());
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("Opción desconocida en census: {flag}"));
+            }
+            value => positionals.push(value),
+        }
+        index += 1;
+    }
+    let dir = census::census_dir()?;
+    let show = |value: serde_json::Value| -> Result<i32, String> {
+        let profile = census::load(&dir)?;
+        match (as_json, profile) {
+            (false, Some(profile)) => println!("{}", census::render(&profile)),
+            _ => print_json(&value)?,
+        }
+        Ok(0)
+    };
+    let code = code.as_deref();
+    match positionals.first().copied().unwrap_or("status") {
+        "status" => show(census::status(&dir)?),
+        "show" => {
+            print_json(&census::status(&dir)?)?;
+            Ok(0)
+        }
+        "scan" => {
+            if code.is_none() && interactive() {
+                print_notice();
+            }
+            census_permission("census.scan", "¿Autorizas el censo de harnesses, modelos y equipo?", code)?;
+            census::scan(&dir, true, &[])?;
+            show(census::status(&dir)?)?;
+            if census::load(&dir)?.as_ref().is_some_and(census::proposal_is_adopted) {
+                eprintln!("La investidura propuesta ya es la vigente: no hay nada que adoptar.");
+                Ok(0)
+            } else if interactive() && ask_permission("¿Adoptas esta investidura para las cámaras y logic-colosseum?") {
+                show(census::adopt(&dir, true)?)
+            } else {
+                eprintln!("Propuesta guardada sin adoptar: `parlamento census adopt` cuando quieras.");
+                Ok(0)
+            }
+        }
+        "adopt" => {
+            census_permission("census.adopt", "¿Adoptas la investidura propuesta?", code)?;
+            show(census::adopt(&dir, true)?)
+        }
+        "seat" => {
+            let (Some(role), Some(harness), true) =
+                (positionals.get(1), positionals.get(2), positionals.len() > 3)
+            else {
+                return Err("Uso: parlamento census seat <rol|colosseum|all> <harness> <modelo> [--family <familia>]".into());
+            };
+            let request = census::SeatRequest {
+                harness: (*harness).to_string(),
+                model: positionals[3..].join(" "),
+                family: family.clone(),
+            };
+            show(census::pin(&dir, role, &request)?)
+        }
+        "unseat" => {
+            let role = positionals.get(1).ok_or("Uso: parlamento census unseat <rol|colosseum|all>")?;
+            show(census::unpin(&dir, role)?)
+        }
+        "decline" => show(census::decline(&dir)?),
+        "reset" => {
+            census_permission("census.reset", "¿Borras el censo y los asientos fijados?", code)?;
+            show(census::reset(&dir, true)?)
+        }
+        other => Err(format!(
+            "Subcomando de census desconocido: {other}. Usa status|scan|adopt|seat|unseat|show|decline|reset."
+        )),
+    }
 }
 
 fn run_telemetry(args: &[String]) -> Result<i32, String> {
@@ -297,10 +503,7 @@ fn run_adr(args: &[String]) -> Result<i32, String> {
         "migrate" => {
             let project = args.get(1).map(Path::new).unwrap_or(&cwd);
             let report = graph_ops::migrate_project_adrs(project)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
+            print_json(&report)?;
             Ok(0)
         }
         "render" => {
@@ -324,10 +527,7 @@ fn run_rules(args: &[String]) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let project = args.get(1).map(Path::new).unwrap_or(&cwd);
     let report = graph_ops::build_rules(project)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
+    print_json(&report)?;
     Ok(0)
 }
 
@@ -342,10 +542,7 @@ fn run_init(args: &[String]) -> Result<i32, String> {
         .map(Path::new)
         .unwrap_or(&cwd);
     let report = graph_ops::init_graph(project)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-    );
+    print_json(&report)?;
     Ok(0)
 }
 
@@ -401,10 +598,21 @@ fn run_start(args: &[String]) -> Result<i32, String> {
     let mut high_risk = false;
     let mut reversible = true;
     let mut urgent = false;
+    let mut seats = Vec::new();
 
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
+            "--seat" => {
+                index += 1;
+                let raw = args
+                    .get(index)
+                    .ok_or("Falta <rol>=<harness>:<modelo> tras --seat")?;
+                let (role, seat) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("Asiento inválido `{raw}`: usa <rol>=<harness>:<modelo>"))?;
+                seats.push((role.trim().to_string(), census::SeatRequest::parse(seat)?));
+            }
             "--fast-track" => explicit_track = Some(Track::FastTrack),
             "--urgent" => urgent = true,
             "--plenary" | "--colosseum" => explicit_track = Some(Track::PlenaryColosseum),
@@ -433,7 +641,7 @@ fn run_start(args: &[String]) -> Result<i32, String> {
         );
     };
 
-    let session = service::start(StartOptions {
+    let mut session = service::start(StartOptions {
         project: (*project).to_string(),
         prompt: (*prompt).to_string(),
         explicit_track,
@@ -443,10 +651,14 @@ fn run_start(args: &[String]) -> Result<i32, String> {
         urgent,
         runs_dir: None,
     })?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&session).map_err(|error| error.to_string())?
-    );
+    let warnings = service::seat_session(&mut session, &seats)?;
+    for warning in &warnings {
+        eprintln!("Aviso de asientos: {warning}");
+    }
+    if let Some(hint) = census::start_note().get("hint").and_then(serde_json::Value::as_str) {
+        eprintln!("Censo: {hint} CLI: `parlamento census scan`.");
+    }
+    print_json(&session)?;
     Ok(0)
 }
 
@@ -471,10 +683,7 @@ fn run_session(args: &[String], publish: bool, dry_run: bool) -> Result<i32, Str
         }
         "status" => {
             let current = session_status(&session)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&current).map_err(|error| error.to_string())?
-            );
+            print_json(&agentic::with_moves(&session, &current, &current))?;
             Ok(0)
         }
         "grill" => run_grill(&mut session, rest),
@@ -501,7 +710,7 @@ fn run_grill(session: &mut Session, args: &[String]) -> Result<i32, String> {
         }
     }
     let output = service::grill(session, &answers, skip.as_deref())?;
-    println!("{}", serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?);
+    print_json(&output)?;
     Ok(0)
 }
 
@@ -516,10 +725,7 @@ fn run_prepare(session: &Session, args: &[String]) -> Result<i32, String> {
         .cloned()
         .collect::<Vec<_>>();
     let output = prepare(session, chamber_name, &skill_names)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&output).map_err(|error| error.to_string())?
-    );
+    print_json(&output)?;
     Ok(0)
 }
 
@@ -550,20 +756,14 @@ fn run_accept(session: &mut Session, args: &[String]) -> Result<i32, String> {
     let used = UsedModel::declared(harness, model, family, tokens)?;
     let raw = fs::read_to_string(response_path).map_err(|error| error.to_string())?;
     let next = service::accept_raw(session, chamber_name, &raw, used)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&next).map_err(|error| error.to_string())?
-    );
+    print_json(&agentic::with_moves(session, &next, &next))?;
     Ok(0)
 }
 
 fn run_guard_session(session: &mut Session) -> Result<i32, String> {
     let output = guard_session(session)?;
-    print_guard(&GuardOutput {
-        publish: false,
-        verdict: output.verdict,
-        findings: output.findings,
-    })
+    print_json(&agentic::with_moves(session, &output.status, &output))?;
+    Ok(if output.findings.is_empty() { 0 } else { 4 })
 }
 
 fn run_guard(scan_path: Option<&str>, publish: bool) -> Result<i32, String> {
@@ -574,11 +774,8 @@ fn run_guard(scan_path: Option<&str>, publish: bool) -> Result<i32, String> {
 }
 
 fn print_guard(output: &GuardOutput) -> Result<i32, String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(output).map_err(|error| error.to_string())?
-    );
-    Ok(if output.findings.is_empty() { 0 } else { 1 })
+    print_json(output)?;
+    Ok(if output.findings.is_empty() { 0 } else { 4 })
 }
 
 /// Feedback flags shared by `promulgate` and `close`.
@@ -664,10 +861,7 @@ fn run_promulgate(session: &mut Session, args: &[String], dry_run: bool) -> Resu
         chosen_option.as_deref(),
         feedback,
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
-    );
+    print_json(&report)?;
     Ok(0)
 }
 
@@ -684,10 +878,7 @@ fn run_close(session: &mut Session, args: &[String]) -> Result<i32, String> {
 
     let feedback = feedback.build()?;
     let record = close_session(session, feedback)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?
-    );
+    print_json(&record)?;
     Ok(0)
 }
 
@@ -728,10 +919,7 @@ fn run_evals(args: &[String]) -> Result<i32, String> {
         project_filter.as_deref(),
         file_override.as_deref().map(Path::new),
     )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
-    );
+    print_json(&report)?;
     Ok(0)
 }
 
@@ -781,10 +969,7 @@ fn run_cervantes(args: &[String]) -> Result<i32, String> {
                 );
             };
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
-                );
+                print_json(&output)?;
             } else {
                 println!("{}", output.compact);
             }
@@ -843,10 +1028,7 @@ fn run_cervantes(args: &[String]) -> Result<i32, String> {
                 "Uso: parlamento cervantes rewrite <archivo> [--repo <dir>] [--backend claude|cursor] [--apply]".to_string()
             })?;
             let output = cervantes::rewrite_file(&repo, &file, backend, apply)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
-            );
+            print_json(&output)?;
             Ok(0)
         }
         "install-hooks" => {
@@ -876,14 +1058,109 @@ fn run_cervantes(args: &[String]) -> Result<i32, String> {
                 .map(std::path::PathBuf::from)
                 .ok_or_else(|| "No se encontró USERPROFILE ni HOME.".to_string())?;
             let report = cervantes::install_global_hooks(&home, &bin_path, dry_run)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
+            print_json(&report)?;
             Ok(0)
         }
         _ => Err(
             "Uso: parlamento cervantes <check|hook|rewrite|install-hooks> ...".into(),
         ),
+    }
+}
+
+/// Puerta humana. Solo funciona en una terminal: un agente sin TTY no puede aprobarse a sí mismo.
+fn run_gate(args: &[String]) -> Result<i32, String> {
+    use std::io::Write;
+    let dir = gate::gate_dir()?;
+    let requests = gate::pending(&dir)?;
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let listed: Vec<_> = requests
+                .iter()
+                .map(|r| serde_json::json!({ "id": r.id, "op": r.op, "created": r.created, "approved": r.approved_at.is_some() }))
+                .collect();
+            print_json(&listed)?;
+            return Ok(0);
+        }
+        Some("deny") => {
+            let id = args.get(1).ok_or("E_USAGE: parlamento gate deny <id>")?;
+            gate::deny(&dir, id)?;
+            eprintln!("Solicitud {id} rechazada.");
+            return Ok(0);
+        }
+        Some(other) => return Err(format!("E_USAGE: subcomando de gate desconocido: {other}")),
+        None => {}
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err("E_TTY: `parlamento gate` es del humano y solo se aprueba en una terminal interactiva.".into());
+    }
+    let waiting: Vec<_> = requests.iter().filter(|r| r.approved_at.is_none()).collect();
+    if waiting.is_empty() {
+        println!("No hay solicitudes pendientes.");
+        return Ok(0);
+    }
+    let mut stdout = std::io::stdout();
+    for request in waiting {
+        println!("\n\x1b[1mPuerta humana\x1b[0m · solicitud {} · {}", request.id, request.op);
+        match request.op.as_str() {
+            "census.scan" => print_notice(),
+            "census.adopt" => eprintln!("Cambia los asientos de las cámaras y de logic-colosseum por la investidura propuesta (`parlamento census` la muestra)."),
+            "census.reset" => eprintln!("Borra el perfil del censo y los asientos fijados; las cámaras vuelven al catálogo."),
+            _ => {}
+        }
+        let _ = stdout.flush();
+        if !ask_permission(&format!("¿Autorizas `{}`?", request.op)) {
+            gate::deny(&dir, &request.id)?;
+            println!("Rechazada. El agente recibirá E_CONSENT.");
+            continue;
+        }
+        let code = gate::approve(&dir, &request.id)?;
+        println!(
+            "\n   ┌────────────────────────┐\n   │   \x1b[1;38;2;190;242;100m{code}\x1b[0m            │\n   └────────────────────────┘\n   Díselo al agente. Vale una vez, solo para `{}`, durante 10 minutos.",
+            request.op
+        );
+    }
+    Ok(0)
+}
+
+fn run_floor(args: &[String]) -> Result<i32, String> {
+    let folder = args.first().filter(|a| !a.starts_with("--")).ok_or("E_USAGE: parlamento floor <carpeta> [--follow] [--seat <cámara>]")?;
+    let follow = args.iter().any(|a| a == "--follow");
+    let seat = args.iter().position(|a| a == "--seat").and_then(|i| args.get(i + 1)).map(String::as_str);
+    let session = load_session(Path::new(folder))?;
+    let mut seen = 0usize;
+    loop {
+        let events = agentic::read_events(&session.directory);
+        for event in events.iter().skip(seen) {
+            if agentic::event_matches(event, seat) {
+                println!("{event}");
+            }
+        }
+        seen = events.len();
+        let closed = matches!(load_session(Path::new(folder))?.state.as_str(), "promulgated" | "aborted");
+        if !follow || closed {
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Espejo para el humano: un tablero de solo lectura que se refresca cada segundo.
+fn run_watch(args: &[String]) -> Result<i32, String> {
+    let folder = args.first().filter(|a| !a.starts_with("--")).ok_or("E_USAGE: parlamento watch <carpeta> [--once]")?;
+    let live = std::io::stdout().is_terminal() && !args.iter().any(|a| a == "--once");
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    loop {
+        let session = load_session(Path::new(folder))?;
+        let status = session_status(&session)?;
+        let frame = agentic::mirror(&session, &status, color);
+        if live {
+            println!("\x1b[2J\x1b[H{frame}");
+        } else {
+            println!("{frame}");
+        }
+        if !live || matches!(session.state.as_str(), "promulgated" | "aborted") {
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }

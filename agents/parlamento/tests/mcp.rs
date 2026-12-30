@@ -14,6 +14,15 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn call_tool(name: &str, arguments: Value) -> (bool, Value) {
+    // Never read the census of the machine running the tests.
+    std::env::set_var(
+        parlamento::workspace::census::CENSUS_DIR_ENV,
+        std::env::temp_dir().join("parlamento-tests-no-census"),
+    );
+    std::env::set_var(
+        parlamento::workspace::gate::GATE_DIR_ENV,
+        std::env::temp_dir().join("parlamento-tests-gates"),
+    );
     let response = handle_message(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -81,6 +90,8 @@ fn mcp_handshake_lists_all_parlamento_tools() {
             "darwin",
             "parlamento_context",
             "parlamento_check",
+            "parlamento_census",
+            "parlamento_expand",
             "cervantes_check",
             "cervantes_rewrite"
         ]

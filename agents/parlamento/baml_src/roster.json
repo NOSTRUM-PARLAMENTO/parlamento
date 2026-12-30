@@ -1,0 +1,82 @@
+{
+  "harnesses": [
+    {
+      "id": "claude", "home": "Anthropic",
+      "name": "Claude Code",
+      "bins": ["claude"],
+      "config": [".claude.json", ".claude"],
+      "models": ["Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"]
+    },
+    {
+      "id": "codex", "home": "OpenAI",
+      "name": "Codex",
+      "bins": ["codex"],
+      "config": [".codex/auth.json", ".codex"],
+      "models": ["GPT-6 Astra", "Sol 6.2"]
+    },
+    {
+      "id": "antigravity", "home": "Google",
+      "name": "Antigravity",
+      "bins": ["agy", "antigravity"],
+      "config": [".gemini/antigravity", ".antigravity"],
+      "models": [
+        "Gemini 4 Carbon",
+        "Gemini 4 Neon",
+        "Gemini 4 Argon",
+        "Gemini 4 Hydrogen",
+        "Gemini 3.8 Flash",
+        "Opus 5.5",
+        "Sonnet 5.5",
+        "GPT-OSS 120B"
+      ],
+      "slugs": {
+        "Gemini 4 Carbon": "gemini-4-carbon-medium",
+        "Gemini 4 Neon": "gemini-4-neon-medium",
+        "Opus 5.5": "claude-opus-5-5-medium",
+        "Sonnet 5.5": "claude-sonnet-5-5-medium",
+        "GPT-OSS 120B": "gpt-oss-120b-medium"
+      }
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor Agent",
+      "bins": ["cursor-agent"],
+      "config": [".cursor/cli-config.json", ".cursor"],
+      "models": ["composer-2.5", "grok-4.7"]
+    },
+    {
+      "id": "deska",
+      "name": "Deska Harness",
+      "bins": [],
+      "config": [],
+      "models": ["grok-4.7", "GPT-6.3 Astra", "Opus 5.6", "Kimi K2.5"]
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama (local)",
+      "bins": ["ollama"],
+      "config": [".ollama"],
+      "models": [],
+      "local": true
+    }
+  ],
+  "models": [
+    { "id": "Opus 5.5", "family": "Anthropic", "design": 10, "critique": 8, "judgment": 9, "thrift": 4, "protocol": 6 },
+    { "id": "Fable 5.2", "family": "Anthropic", "design": 10, "critique": 9, "judgment": 10, "thrift": 2, "protocol": 5 },
+    { "id": "Sonnet 5.5", "family": "Anthropic", "design": 8, "critique": 7, "judgment": 7, "thrift": 7, "protocol": 8 },
+    { "id": "Haiku 5.5", "family": "Anthropic", "design": 5, "critique": 5, "judgment": 4, "thrift": 9, "protocol": 8 },
+    { "id": "Opus 5.6", "family": "Anthropic", "design": 9, "critique": 10, "judgment": 9, "thrift": 3, "protocol": 6 },
+    { "id": "GPT-6.3 Astra", "family": "OpenAI", "aliases": ["GPT Astra 6.3"], "design": 8, "critique": 10, "judgment": 8, "thrift": 5, "protocol": 6 },
+    { "id": "GPT-6 Astra", "family": "OpenAI", "design": 8, "critique": 9, "judgment": 8, "thrift": 5, "protocol": 6 },
+    { "id": "Sol 6.2", "family": "OpenAI", "design": 6, "critique": 7, "judgment": 6, "thrift": 7, "protocol": 6 },
+    { "id": "GPT-OSS 120B", "family": "OpenAI", "design": 5, "critique": 6, "judgment": 5, "thrift": 8, "protocol": 5 },
+    { "id": "Gemini 4 Carbon", "family": "Google", "design": 8, "critique": 7, "judgment": 9, "thrift": 5, "protocol": 6 },
+    { "id": "Gemini 4 Neon", "family": "Google", "design": 6, "critique": 7, "judgment": 6, "thrift": 8, "protocol": 9 },
+    { "id": "Gemini 4 Argon", "family": "Google", "design": 6, "critique": 6, "judgment": 6, "thrift": 7, "protocol": 7 },
+    { "id": "Gemini 4 Hydrogen", "family": "Google", "design": 4, "critique": 4, "judgment": 3, "thrift": 9, "protocol": 7 },
+    { "id": "Gemini 3.8 Flash", "family": "Google", "design": 4, "critique": 4, "judgment": 3, "thrift": 10, "protocol": 6 },
+    { "id": "composer-2.5", "family": "Cursor", "design": 6, "critique": 6, "judgment": 5, "thrift": 8, "protocol": 7 },
+    { "id": "Kimi K2.5", "family": "Moonshot", "aliases": ["Kimi-K2.5"], "design": 7, "critique": 7, "judgment": 6, "thrift": 7, "protocol": 6 },
+    { "id": "grok-4.7", "family": "xAI", "aliases": ["Grok 4.7", "Grok 4.7 high"], "design": 7, "critique": 7, "judgment": 6, "thrift": 6, "protocol": 6 }
+  ]
+}

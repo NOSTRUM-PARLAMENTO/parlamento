@@ -1,3 +1,4 @@
+pub mod agentic;
 pub mod campaign;
 pub mod cervantes;
 pub mod cli;

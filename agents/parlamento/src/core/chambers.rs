@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::baml_client::types::{
     Chamber as BamlChamber, Committee as BamlCommittee, Track as BamlTrack,
 };
 use crate::workspace::catalog;
+use crate::workspace::census::Seat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,11 +247,35 @@ pub struct ChamberSpec {
     pub model: String,
     pub family: String,
     pub skills: Vec<String>,
+    /// Identificador para `task_start` cuando difiere de `model` (censo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// `catalog`, `recommended` (censo adoptado), `pinned` o `session`.
+    pub source: String,
 }
 
 /// Models come from `baml_src/catalog.json` (`chambers`); `guard` is the Rust rule set.
 pub fn spec(chamber: Chamber) -> Result<ChamberSpec, String> {
+    seated_spec(chamber, None)
+}
+
+/// Like [`spec`], but a session seat (census or a user request) replaces the catalog model.
+pub fn seated_spec(
+    chamber: Chamber,
+    seats: Option<&BTreeMap<String, Seat>>,
+) -> Result<ChamberSpec, String> {
     let skills = catalog::default_names(chamber.as_str())?;
+    if let Some(seat) = seats.and_then(|seats| seats.get(chamber.as_str())) {
+        return Ok(ChamberSpec {
+            chamber,
+            harness: seat.harness.clone(),
+            model: seat.model.clone(),
+            family: seat.family.clone(),
+            skills,
+            slug: seat.slug.clone(),
+            source: seat.source.clone(),
+        });
+    }
     let model = match chamber {
         Chamber::Guard => catalog::ChamberModel {
             harness: "parlamento".into(),
@@ -263,5 +290,7 @@ pub fn spec(chamber: Chamber) -> Result<ChamberSpec, String> {
         model: model.model,
         family: model.family,
         skills,
+        slug: None,
+        source: "catalog".into(),
     })
 }

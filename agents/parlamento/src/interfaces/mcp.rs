@@ -9,7 +9,8 @@ use crate::core::chambers::Committee;
 use crate::core::evals::UsedModel;
 use crate::core::workflow::assert_chamber;
 use crate::engine::graph_ops;
-use crate::interfaces::{cervantes, darwin, skills};
+use crate::interfaces::{agentic, cervantes, darwin, skills};
+use crate::workspace::{census, gate};
 use crate::interfaces::service::{
     self, build_feedback, close_session, ensure_open, guard_session, guard_standalone,
     load_session, parse_track, parse_track_fit, prepare, promulgate_session, session_status,
@@ -261,9 +262,14 @@ fn tool_ok(value: impl serde::Serialize) -> Value {
     })
 }
 
+/// El texto conserva el mensaje; `structuredContent` lleva `{e, why, fix?, retry, exit}`.
 fn tool_err(message: impl Into<String>) -> Value {
+    let message = message.into();
+    let (mut fault, exit) = agentic::fault(&message);
+    fault["exit"] = json!(exit);
     json!({
-        "content": [{ "type": "text", "text": message.into() }],
+        "content": [{ "type": "text", "text": message }],
+        "structuredContent": fault,
         "isError": true
     })
 }
@@ -324,6 +330,21 @@ fn opt_string_vec(args: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
+fn parse_seat_overrides(args: &Value) -> Result<Vec<(String, census::SeatRequest)>, String> {
+    match args.get("seats") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(role, value)| {
+                serde_json::from_value(value.clone())
+                    .map(|request| (role.clone(), request))
+                    .map_err(|error| format!("Asiento inválido para {role}: {error}"))
+            })
+            .collect(),
+        Some(_) => Err("`seats` debe ser un objeto rol → {harness, model, family?}.".into()),
+    }
+}
+
 fn parse_feedback_args(args: &Value) -> Result<Option<crate::core::evals::UserFeedback>, String> {
     let rating = opt_u8(args, "rating")?;
     let track_fit = match opt_str(args, "track_fit") {
@@ -335,10 +356,37 @@ fn parse_feedback_args(args: &Value) -> Result<Option<crate::core::evals::UserFe
 }
 
 fn call_tool(name: &str, args: &Value) -> Value {
-    match dispatch_tool(name, args) {
+    let result = match dispatch_tool(name, args) {
         Ok(result) => result,
+        Err(message) => return tool_err(message),
+    };
+    match args.get("budget").and_then(Value::as_u64) {
+        Some(budget) => fold_result(result, budget as usize),
+        None => result,
+    }
+}
+
+/// `budget`: re-emite el resultado plegado en `{tok, budget, v}` (ver `parlamento_expand`).
+fn fold_result(result: Value, budget: usize) -> Value {
+    let Some(text) = result["content"][0]["text"].as_str() else {
+        return result;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return result;
+    };
+    match agentic::fold(&value, budget) {
+        Ok(folded) => json!({
+            "content": [{ "type": "text", "text": folded.to_string() }],
+            "isError": false
+        }),
         Err(message) => tool_err(message),
     }
+}
+
+/// Puerta humana para una operación del censo: sin `code` abre la solicitud y devuelve E_CONSENT.
+fn gated(op: &str, args: &Value) -> Result<bool, String> {
+    gate::check(op, opt_str(args, "code"), census::notice())?;
+    Ok(true)
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
@@ -359,8 +407,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             let irreversible = opt_bool(args, "irreversible", false);
             let urgent = opt_bool(args, "urgent", false);
             let runs_dir = opt_str(args, "runs_dir").map(PathBuf::from);
+            let overrides = parse_seat_overrides(args)?;
 
-            let session = service::start(StartOptions {
+            let mut session = service::start(StartOptions {
                 project,
                 prompt,
                 explicit_track,
@@ -370,13 +419,46 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 urgent,
                 runs_dir,
             })?;
-            Ok(tool_ok(session))
+            let warnings = service::seat_session(&mut session, &overrides)?;
+            let mut output = serde_json::to_value(&session).map_err(|error| error.to_string())?;
+            output["census"] = census::start_note();
+            if !warnings.is_empty() {
+                output["seat_warnings"] = json!(warnings);
+            }
+            Ok(tool_ok(output))
+        }
+        "parlamento_census" => {
+            let dir = census::census_dir()?;
+            match opt_str(args, "op").unwrap_or("status") {
+                "status" => census::status(&dir).map(tool_ok),
+                "scan" => {
+                    let declared: Vec<census::DeclaredHarness> = match args.get("harnesses") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(value) => serde_json::from_value(value.clone())
+                            .map_err(|error| format!("`harnesses` inválido: {error}"))?,
+                    };
+                    census::scan(&dir, gated("census.scan", args)?, &declared).map(tool_ok)
+                }
+                "adopt" => census::adopt(&dir, gated("census.adopt", args)?).map(tool_ok),
+                "seat" => {
+                    let request = census::SeatRequest {
+                        harness: req_str(args, "harness")?.to_string(),
+                        model: req_str(args, "model")?.to_string(),
+                        family: opt_str(args, "family").map(str::to_string),
+                    };
+                    census::pin(&dir, req_str(args, "role")?, &request).map(tool_ok)
+                }
+                "unseat" => census::unpin(&dir, req_str(args, "role")?).map(tool_ok),
+                "decline" => census::decline(&dir).map(tool_ok),
+                "reset" => census::reset(&dir, gated("census.reset", args)?).map(tool_ok),
+                other => Err(format!("Operación de censo desconocida: {other}")),
+            }
         }
         "parlamento_status" => {
             let session_dir = Path::new(req_str(args, "session_dir")?);
             let session = load_session(session_dir)?;
             let current = session_status(&session)?;
-            Ok(tool_ok(current))
+            Ok(tool_ok(agentic::with_moves(&session, &current, &current)))
         }
         "parlamento_grill" => {
             let session_dir = Path::new(req_str(args, "session_dir")?);
@@ -424,7 +506,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             };
 
             let next = service::accept_raw(&mut session, chamber, &raw, used)?;
-            Ok(tool_ok(next))
+            Ok(tool_ok(agentic::with_moves(&session, &next, &next)))
         }
         "parlamento_guard" => {
             let publish = opt_bool(args, "publish", false);
@@ -435,7 +517,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 }
                 let mut session = load_session(Path::new(dir))?;
                 let output = guard_session(&mut session)?;
-                Ok(tool_ok(output))
+                Ok(tool_ok(agentic::with_moves(&session, &output.status, &output)))
             } else if let Some(path) = scan_path {
                 let output = guard_standalone(path, publish)?;
                 Ok(tool_ok(output))
@@ -519,11 +601,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             let result = cervantes::rewrite_file(project, file, backend, apply)?;
             Ok(tool_ok(result))
         }
+        "parlamento_expand" => agentic::expand(req_str(args, "ref")?).map(tool_ok),
         other => Err(format!("Herramienta desconocida: {other}")),
     }
 }
 
-fn tool_definitions() -> Value {
+pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "parlamento_start",
@@ -564,6 +647,19 @@ fn tool_definitions() -> Value {
                     "runs_dir": {
                         "type": "string",
                         "description": "Carpeta base opcional donde guardar las sesiones."
+                    },
+                    "seats": {
+                        "type": "object",
+                        "description": "Solo para esta sesión, lo que el usuario pidió ('usa parlamento con <modelo> de <harness>'): rol (lower_house, senate, budget, president, colosseum.blue|red|judge|moderator, colosseum o all) → {harness, model, family?}. Se usa tal cual; las reglas de familias quedan como avisos.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "harness": { "type": "string" },
+                                "model": { "type": "string" },
+                                "family": { "type": "string" }
+                            },
+                            "required": ["harness", "model"]
+                        }
                     }
                 },
                 "required": ["project_path", "prompt"]
@@ -842,6 +938,54 @@ fn tool_definitions() -> Value {
                         "description": "Rutas modificadas opcionales."
                     }
                 }
+            }
+        },
+        {
+            "name": "parlamento_census",
+            "description": "Censo de la máquina: harnesses, modelos y equipo, y la investidura de cada cámara y rol de logic-colosseum (Rust determinista, 0 tokens). `scan`, `adopt` y `reset` pasan por la puerta humana: sin `code` devuelven E_CONSENT con un `relay` que le das al usuario tal cual; él ejecuta `parlamento gate` en su terminal y te dice el código, que vale una vez. Nunca inventes ni reutilices un código. `seat`/`unseat` fijan lo que el usuario pide ('usa parlamento con <modelo> de <harness>') y se usan tal cual. `decline` registra que el usuario no quiere censo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["status", "scan", "adopt", "seat", "unseat", "decline", "reset"],
+                        "description": "Operación (por defecto status)."
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "scan/adopt/reset: código de un solo uso que el usuario obtuvo con `parlamento gate`."
+                    },
+                    "harnesses": {
+                        "type": "array",
+                        "description": "Harnesses que `tasks_list` de Deska ofrece, aunque su binario no esté en el PATH.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "harness": { "type": "string" },
+                                "models": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["harness"]
+                        }
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "seat/unseat: lower_house, senate, budget, president, colosseum.blue|red|judge|moderator, colosseum o all."
+                    },
+                    "harness": { "type": "string", "description": "seat: harness (claude, codex, antigravity, cursor, ollama…)." },
+                    "model": { "type": "string", "description": "seat: modelo tal como lo nombra el usuario." },
+                    "family": { "type": "string", "description": "seat: familia (opcional; se infiere del nombre)." }
+                }
+            }
+        },
+        {
+            "name": "parlamento_expand",
+            "description": "Devuelve completo un nodo plegado por `budget` (`@vista#/puntero`). Toda herramienta acepta `budget` (tokens aproximados) y entonces responde {tok, budget, v}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "Referencia `@vista#/puntero` tal como aparece en `v`." }
+                },
+                "required": ["ref"]
             }
         },
         {

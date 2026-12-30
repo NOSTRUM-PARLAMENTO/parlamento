@@ -105,6 +105,10 @@ pub struct Session {
     /// expediente que leen las cámaras.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Checkpoint>,
+    /// Asientos del censo al iniciar (`crate::workspace::census`). Sin censo ni pedido del
+    /// usuario queda vacío y cada cámara usa `baml_src/catalog.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seats: Option<BTreeMap<String, crate::workspace::census::Seat>>,
 }
 
 /// Rutas sin commit (con untracked) al iniciar la sesión. Sin un commit previo, el diff del
@@ -254,6 +258,7 @@ pub fn start_session(
         metrics: SessionMetrics::default(),
         grill: None,
         checkpoint: checkpoint(&project),
+        seats: None,
     };
     write_new(&session.task_path, prompt)?;
     let project_name = project
@@ -356,10 +361,6 @@ fn write_new(path: &str, contents: &str) -> Result<(), String> {
 
 /// `git status --porcelain=v1` del proyecto. El inventario de las cámaras omite los untracked.
 fn git_status(project: &Path, untracked: bool) -> GitStatus {
-    let unavailable = GitStatus {
-        status: GitAvailability::Unavailable,
-        output: String::new(),
-    };
     let mut command = Command::new("git");
     command
         .args([
@@ -376,7 +377,23 @@ fn git_status(project: &Path, untracked: bool) -> GitStatus {
             "--",
             ".",
         ])
-        .current_dir(project)
+        .current_dir(project);
+    match run_capped(&mut command, Duration::from_secs(5)) {
+        Some(output) => GitStatus {
+            status: GitAvailability::Available,
+            output,
+        },
+        None => GitStatus {
+            status: GitAvailability::Unavailable,
+            output: String::new(),
+        },
+    }
+}
+
+/// Runs `command` without stdin or stderr, killing it after `timeout`. Returns its stdout (at most
+/// 32 KiB) only when it exits successfully.
+pub(crate) fn run_capped(command: &mut Command, timeout: Duration) -> Option<String> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -385,37 +402,24 @@ fn git_status(project: &Path, untracked: bool) -> GitStatus {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => return unavailable,
-    };
+    let mut child = command.spawn().ok()?;
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > Duration::from_secs(5) => {
+            Ok(None) if started.elapsed() > timeout => {
                 let _ = child.kill();
-                return unavailable;
+                let _ = child.wait();
+                return None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return unavailable,
+            Err(_) => return None,
         }
     };
     if !status.success() {
-        return unavailable;
+        return None;
     }
-    let output = child
-        .stdout
-        .take()
-        .map(read_capped)
-        .unwrap_or(Ok(String::new()));
-    match output {
-        Ok(output) => GitStatus {
-            status: GitAvailability::Available,
-            output,
-        },
-        Err(_) => unavailable,
-    }
+    child.stdout.take().and_then(|stdout| read_capped(stdout).ok())
 }
 
 fn read_capped(mut stdout: std::process::ChildStdout) -> Result<String, ()> {

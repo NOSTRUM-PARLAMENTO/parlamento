@@ -3,12 +3,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::chambers::Chamber;
+use crate::core::chambers::{seated_spec, Chamber};
 use crate::core::evals::{
     hash_project, ChamberEval, EvalOutcome, EvalRecord, PromulgatedKind, RuleSignals,
     UsedModel, UserFeedback, UserPreferences, EVAL_SCHEMA_VERSION,
 };
-use crate::core::workflow::{chamber_spec, current_results, digest, status, Receipt};
+use crate::core::workflow::{current_results, digest, status, Receipt};
 use crate::output::promulgate::PromulgationReport;
 use crate::workspace::project::Session;
 
@@ -142,7 +142,7 @@ pub fn build_eval_record(
         if counters.is_none() && receipt.is_none() {
             continue;
         }
-        let spec = chamber_spec(chamber)?;
+        let spec = seated_spec(chamber, session.seats.as_ref())?;
         let attempts = counters
             .map(|c| c.attempts)
             .unwrap_or_else(|| {

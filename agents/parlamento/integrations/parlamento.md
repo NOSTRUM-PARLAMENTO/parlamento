@@ -44,10 +44,23 @@ Aplica esta fase antes de `parlamento_start` cuando la petición parezca `commit
 3. Si la respuesta trae `checkpoint`, el proyecto tiene `checkpoint.total` rutas sin commit. Detente antes de lanzar cámaras o agentes: muestra `checkpoint.files` al usuario y propón un commit con `git_ship` y esos archivos. Sigue solo cuando el usuario haga el commit o diga que continúes sin él. Sin commit, el diff del agente se mezcla con esos cambios y no se puede revertir solo lo suyo.
 4. Llama a `tasks_list` una vez para comprobar qué harnesses/modelos están disponibles en Deska.
 5. Muestra al usuario en 2–4 líneas: `track`, cámaras pendientes y máximo de rondas.
+6. Si el usuario pidió un modelo ("usa parlamento con `<modelo>` de `<harness>`"), pásalo en `seats` de `parlamento_start` (rol, `colosseum` o `all` → `{harness, model}`) y úsalo como lo pide. Muestra cada `seat_warnings`; no lo cambies por tu cuenta.
+
+### 1b. Censo de la máquina (`parlamento_census`)
+
+Parlamento elige el modelo de cada cámara y de cada rol de `logic-colosseum` según los harnesses de esta máquina. Rust decide los asientos a 0 tokens y nunca escanea sin permiso.
+
+1. Si `parlamento_start` devuelve `census.status: "sin_censo"`, pregunta al usuario una vez si autoriza el censo. Muéstrale qué se inspecciona: `notice` de `parlamento_census` (`op: "status"`).
+2. Si acepta, llama a `parlamento_census` con `op: "scan"` y, en `harnesses`, lo que `tasks_list` ofrece (`[{harness, models}]`). Rust responde `E_CONSENT` con `relay`: pásaselo al usuario tal cual. Él ejecuta `parlamento gate` en su terminal y te dice un código. Repite la llamada con `code`. El código vale una vez y solo para esa operación. Nunca lo inventes ni lo reutilices.
+3. Muestra la propuesta: asiento, `why`, suplentes, `quorum` y `warnings`. Si el usuario quiere adoptarla, llama a `op: "adopt"`. Esa operación pide otro código de `parlamento gate`.
+4. Si rechaza el censo, llama a `op: "decline"` y sigue con el catálogo.
+5. Para fijar un modelo de forma permanente, usa `op: "seat"` con `role`, `harness` y `model`, y para quitarlo, `op: "unseat"`. Las sesiones nuevas guardan sus asientos en `session.json`.
+6. En el Senado del Pleno, `parlamento_prepare` trae `colosseum_seats` (`colosseum.blue`, `red`, `judge`, `moderator`). Úsalos en lugar de la tabla de `references/models.md`. Un asiento `ollama` es local: entrega el prompt en modo manual.
+7. Abre las tareas hijas en paralelo solo hasta `machine.aforo`.
 
 ### 2. Ejecutar el bucle de cámaras
 
-Llama a `parlamento_status` con `session_dir` y toma `pending[0]` mientras `pending` no esté vacío:
+Llama a `parlamento_status` con `session_dir`. `mic` dice qué cámara tiene la palabra y `moves` lista las únicas jugadas legales, en orden. Tras una objeción del Senado con rondas libres, `mic` es `lower_house`. Sigue `mic` mientras `pending` no esté vacío:
 
 - **Si `pending[0]` es `guard`:**
   1. Llama a `parlamento_guard` solo con `session_dir`. Rust escanea la tarea y el artefacto de la sesión en milisegundos y rechaza `scan_path` y `publish`. Nunca abras una tarea de LLM para `guard`.
@@ -58,7 +71,7 @@ Llama a `parlamento_status` con `session_dir` y toma `pending[0]` mientras `pend
   2. Lee `chamber.harness`, `chamber.model`, `chamber.family` y `request` (los mensajes del prompt BAML generado por Rust).
   3. **Despacho en Deska:**
      - En `plenary_colosseum` cuando `chamber == "senate"`, ejecuta la revisión adversarial con modelos de familias distintas (siguiendo `logic-colosseum` / `colosseum-moderator`) exigiendo explícitamente el **Deletion Test** (si borrar una capa propuesta elimina complejidad o solo la traslada) y la auditoría de **acoplamiento oculto** (*unknown unknowns* entre módulos), y devuelve el veredicto estructurado según el esquema BAML de `AuditBill`.
-     - En cualquier otro caso, abre una tarea hija con `task_start` usando el `harness` y `model` de `chamber` (o el equivalente disponible en `tasks_list`, evitando repetir la familia de `lower_house` cuando ejecutes `senate`). Si el modelo asignado no tiene cuota o no existe, nombra al usuario el sustituto y la pérdida de diversidad antes de abrirlo.
+     - En cualquier otro caso, abre una tarea hija con `task_start` usando el `harness` y `model` de `chamber` (`chamber.slug` si existe; o el equivalente disponible en `tasks_list`, evitando repetir la familia de `lower_house` cuando ejecutes `senate`). Si el modelo asignado no tiene cuota o no existe, nombra al usuario el sustituto y la pérdida de diversidad antes de abrirlo.
      - Pasa el contenido completo del prompt en `request` e indica explícitamente a la tarea hija: **escribe únicamente el JSON que pide el contrato BAML en `<session_dir>/responses/<cámara>.json` y no edites ningún otro archivo**. Es la única escritura permitida: `task_wait` y `task_read` recortan respuestas largas.
   4. Espera con `task_wait` y comprueba que el archivo existe. No reconstruyas una respuesta recortada.
   5. Llama a `parlamento_accept` con `session_dir`, `chamber` `response_file` (ese archivo) y `used_harness`, `used_model` y `used_family` del modelo que respondió. Muestra al usuario cada entrada de `warnings`.

@@ -12,7 +12,7 @@ Catálogo de harnesses y modelos activos para `logic-colosseum`. Cada asignació
 
 Nota sobre `antigravity`: su selector también incluye modelos de otras familias (`Claude Opus 5.5`, `Claude Sonnet 5.5` de Anthropic y `GPT-OSS 120B` de OpenAI) útiles como respaldo de harness. La separación de rivales se rige siempre por la **familia del modelo**, no por el harness. En `task_start`, `antigravity` exige el sufijo de esfuerzo en el ID: `gemini-4-carbon-medium`, `gemini-4-neon-medium`, `claude-opus-5-5-medium`, `claude-sonnet-5-5-medium`, `gpt-oss-120b-medium`.
 
-Parlamento toma la asignación de sus cámaras de `agents/parlamento/baml_src/catalog.json`.
+Parlamento toma la asignación de sus cámaras de `agents/parlamento/baml_src/catalog.json`. Con un censo adoptado (`parlamento census`), las cámaras y los roles de Colosseum (`colosseum.blue`, `red`, `judge`, `moderator`) vienen del censo de la máquina y llegan en `chamber` y `colosseum_seats` de `parlamento_prepare`. Esa asignación precede a la de este archivo. Las aptitudes de cada modelo están en `agents/parlamento/baml_src/roster.json`.
 
 Hay 3 familias independientes: Anthropic, OpenAI y Google. En formatos de 3 roles, cada rol usa una familia distinta.
 

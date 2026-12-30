@@ -84,34 +84,7 @@ struct ExportPayload<'a> {
 }
 
 pub fn telemetry_dir() -> Result<PathBuf, String> {
-    let env = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|raw| raw.trim().to_string())
-            .filter(|raw| !raw.is_empty())
-            .map(PathBuf::from)
-    };
-    let dir = if let Some(dir) = env(TELEMETRY_DIR_ENV) {
-        dir
-    } else if cfg!(windows) {
-        env("APPDATA")
-            .ok_or("No se encontró %APPDATA% para la telemetría")?
-            .join("parlamento")
-            .join("telemetry")
-    } else {
-        env("XDG_CONFIG_HOME")
-            .or_else(|| env("HOME").map(|home| home.join(".config")))
-            .ok_or("No se encontró $XDG_CONFIG_HOME ni $HOME para la telemetría")?
-            .join("parlamento")
-            .join("telemetry")
-    };
-    if dir.ancestors().any(|ancestor| ancestor.join(".git").exists()) {
-        return Err(format!(
-            "El directorio de telemetría no puede estar dentro de un repositorio: {}",
-            dir.display()
-        ));
-    }
-    Ok(dir)
+    super::user_config_dir(TELEMETRY_DIR_ENV, "telemetry")
 }
 
 /// Counts one eval record if the user opted in. Errors are ignored on purpose.
